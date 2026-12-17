@@ -1,0 +1,13 @@
+{
+  "host": "0.0.0.0",
+  "port": 8115,
+  "admin_password": "",
+  "horoshop": {
+    "domain": "https://attoys.com.ua",
+    "login": "",
+    "password": ""
+  },
+  "promotion_gallery_db": "",
+  "photo_directory": "D:/ShareFiles/public/foto/box-dmg",
+  "photo_base_url": "http://176.104.6.149:8080/foto/box-dmg"
+}

@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="uk">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BOX-DAMAGE · ATTOYS</title>
+<style>
+  :root{font:16px system-ui;color:#19253b;background:#f3f5f8}body{margin:0}
+  header{background:#19253b;color:white;padding:1rem max(1.25rem,calc((100% - 1080px)/2))}
+  main{max-width:1080px;margin:1.75rem auto;padding:0 1.25rem}
+  h1{margin:0 0 1.2rem}h2{margin:.1rem 0 .9rem;font-size:1.2rem}
+  .tabs{display:flex;gap:.4rem;border-bottom:1px solid #d9e1ec;margin-bottom:1rem}
+  .tabs a{color:#254e92;text-decoration:none;padding:.65rem .85rem;border-bottom:3px solid transparent}
+  .tabs a[aria-current="page"]{font-weight:650;border-color:#254e92}
+  .guide{line-height:1.6}.guide section+section{border-top:1px solid #e3e8f0;margin-top:1.2rem;padding-top:1.2rem}
+  .guide p,.guide li{max-width:80ch}.guide ul,.guide ol{padding-inline-start:1.4rem}
+  .layout{display:grid;grid-template-columns:1fr 1fr;gap:1rem}.card{border:1px solid #d9e1ec;background:white;border-radius:12px;padding:1.15rem;margin-bottom:1rem}
+  form,.fields{display:grid;gap:.7rem}label{display:grid;gap:.25rem}label.check{display:flex;align-items:center}input,select,textarea,button{font:inherit;padding:.45rem;border:1px solid #abb6c8;border-radius:6px}
+  button{background:white;color:#193155;padding:.5rem .75rem;cursor:pointer}button:disabled{cursor:default;opacity:.5}
+  .primary{background:#254e92;color:white;border-color:#254e92}.actions{display:flex;gap:.55rem;flex-wrap:wrap;margin-top:.4rem}
+  .banner-previews{display:flex;flex-wrap:wrap;align-items:flex-start;gap:.9rem}
+  .banner-previews figure{margin:0}.banner-previews figcaption{font-size:.875rem;color:#49586d}
+  .banner-preview{display:block;max-width:100%;height:auto;border:1px solid #e4e8ef}
+  p{margin:.6rem 0}.notice{color:#49586d}
+  .error{color:#a32330}table{width:100%;border-collapse:collapse}td,th{text-align:left;border-bottom:1px solid #e3e8f0;padding:.45rem .35rem;overflow-wrap:anywhere}
+  @media(max-width:750px){.layout{grid-template-columns:1fr}}
+</style>
+<header><strong>ATTOYS · BOX-DAMAGE</strong></header>
+<main>
+<h1>Пошкоджена упаковка</h1>
+<nav class="tabs" aria-label="Розділи панелі">
+  <a href="#catalog" id="catalog-tab" aria-current="page">Керування</a>
+  <a href="#guide" id="guide-tab">Інструкція</a>
+</nav>
+<div id="catalog">
+<div class="layout">
+  <section class="card"><h2>Налаштування</h2>
+    <form id="settings">
+      <label>Стартова ціна, % від РРЦ<input name="percent" type="number" min="1" max="100" step="0.01" required></label>
+      <label>Режим наявності<select name="inventory_mode"><option value="presence">Статус наявності</option><option value="quantity">Складський облік кількості</option></select></label>
+      <label>Статус нової модифікації<input name="absence" required maxlength="100"></label>
+      <label>Година щоденної перевірки за Києвом<input name="daily_hour" type="number" min="0" max="23" required></label>
+      <label>Винятки, по одному артикулу на рядок<textarea name="exclusions" rows="3"></textarea></label>
+      <label class="check"><input name="display" type="checkbox"> Відображати нові модифікації</label>
+      <label class="check"><input name="enabled" type="checkbox"> Щоденно застосовувати зміни</label>
+      <div><button class="primary">Зберегти</button></div>
+    </form>
+  </section>
+  <section class="card"><h2>Плашка 1500 × 1500</h2>
+    <div class="banner-previews">
+      <img class="banner-preview" src="/banner.jpg" width="330" height="330" alt="Фото товару з червоною діагональною плашкою «Пошкоджена упаковка»">
+      <figure>
+        <img class="banner-preview" src="/banner.jpg" width="120" height="120" alt="Плашка «Пошкоджена упаковка» в мініатюрі товару">
+        <figcaption>Мініатюра 120 × 120</figcaption>
+      </figure>
+    </div>
+    <p class="notice" id="approval"></p>
+    <button id="approve" type="button">Погодити цей вигляд</button>
+  </section>
+</div>
+<section class="card">
+  <h2>Перевірка каталогу</h2>
+  <label>Артикул для ручного запуску<input id="article" placeholder="Порожньо — весь каталог"></label>
+  <div class="actions"><button id="preview">Переглянути зміни</button><button id="apply" class="primary">Застосувати зміни</button></div>
+  <p id="note" class="notice" role="status"></p>
+  <div id="report"></div>
+</section>
+</div>
+<article id="guide" class="card guide" aria-labelledby="guide-title" hidden>
+  <h2 id="guide-title">Як працює BOX-DAMAGE</h2>
+  <section>
+    <h3>Артикул і стан упаковки</h3>
+    <p>Для оригіналу зберігаються внутрішній артикул, артикул вітрини та назва. Його стан упаковки — «Ціла упаковка». Копія отримує внутрішній артикул оригіналу з суфіксом <code>-BOX-DMG</code> і посилається на оригінал через батьківський артикул. Артикул на вітрині залишається той самий. Назва модифікації та параметр «Стан упаковки» копії містять «Пошкоджена упаковка».</p>
+    <p>Звичайні характеристики, назва, описи, категорії та фото беруться з оригіналу. Щоденна звірка створює відсутні копії й оновлює поля, що змінилися. Ціни, видимість, наявність і залишки наявних повністю налаштованих копій ведуться окремо.</p>
+  </section>
+  <section>
+    <h3>Ціна, наявність і залишки</h3>
+    <ul>
+      <li>Стартова ціна — 50% від «Стара ціна» (<code>price_old</code>) з округленням вниз до цілої гривні. Наприклад, 4 669 грн дають 2 334 грн. Відсоток у налаштуваннях застосовується до нових копій і копій, які ще чекають на РРЦ.</li>
+      <li>За замовчуванням нова копія прихована та має статус «Немає в наявності». У режимі складського обліку використовується нульовий стартовий залишок Хорошопу.</li>
+      <li>Кількість некондиції передається через <code>STOCK_BOX_DMG</code> (<code>stockBoxDmg</code>). Обмін з 1С веде складські залишки та списання за внутрішнім артикулом копії. Частота обміну з 1С і щоденна звірка каталогу налаштовуються окремо.</li>
+      <li>Автоматичний моніторинг цін і програми ціноутворення пропускають артикули <code>-BOX-DMG</code>. Активна акція на оригіналі не затримує створення копії. За наявності даних акції сервіс використовує звичайне фото товару для плашки.</li>
+    </ul>
+  </section>
+  <section>
+    <h3>Перше фото</h3>
+    <p>Копія отримує JPG 1500 × 1500 із діагональною червоною плашкою на першому фото. Порядок інших фото зберігається. На вкладці «Керування» доступна мініатюра 120 × 120. Кожна нова версія плашки потребує погодження перед записом.</p>
+    <p>Коли РРЦ або фото бракує, нова копія створюється прихованою і потрапляє до списку «Потребують доповнення». Після появи даних наступна звірка додає фото або заповнює стартову ціну, якщо її ще не встановили вручну.</p>
+  </section>
+  <section>
+    <h3>Ручна перевірка і розклад</h3>
+    <ol>
+      <li>Введіть внутрішній артикул або артикул вітрини для точкової перевірки. Порожнє поле означає весь каталог.</li>
+      <li>«Переглянути зміни» читає каталог і показує заплановані дії. «Застосувати зміни» записує їх у Хорошоп і перевіряє результат повторним читанням.</li>
+      <li>Щоденне застосування запускає звірку від указаної години за Києвом. Поки триває перевірка, кнопки запуску недоступні.</li>
+      <li>Під час обмеження запитів Хорошопом панель показує час наступної спроби. Сервіс продовжує поточний запуск автоматично.</li>
+    </ol>
+  </section>
+  <section>
+    <h3>Пропуски та помилки</h3>
+    <p>Журнал пояснює, які артикули потребують ручної обробки. Це задані вручну винятки, зайнятий суфікс в іншій групі, стороння група модифікацій, відсутній параметр «Стан упаковки» або обов’язкові назва чи категорія. Після виправлення причини повторіть перевірку для відповідного артикула.</p>
+  </section>
+</article>
+</main>
+<script>
+  function showTab() {
+    const help = window.location.hash === '#guide';
+    document.querySelector('#catalog').hidden = help;
+    document.querySelector('#guide').hidden = !help;
+    document.querySelector('#catalog-tab').setAttribute('aria-current', help ? 'false' : 'page');
+    document.querySelector('#guide-tab').setAttribute('aria-current', help ? 'page' : 'false');
+  }
+  window.addEventListener('hashchange', showTab);
+  showTab();
+  const form = document.querySelector('#settings');
+  const note = document.querySelector('#note');
+  const reportNode = document.querySelector('#report');
+  const approve = document.querySelector('#approve');
+  let current;
+  let edited = false;
+  const settingsFields = ['percent','inventory_mode','absence','daily_hour','exclusions','display','enabled'];
+  form.addEventListener('input', () => { edited = true; });
+  async function request(path, method = 'GET', body) {
+    const response = await fetch(path, {method, headers: body ? {'Content-Type':'application/json'} : {}, body: body ? JSON.stringify(body) : undefined});
+    if (!response.ok) {
+      const result = await response.json();
+      throw new Error(typeof result.detail === 'string' ? result.detail : 'Перевірте значення полів.');
+    }
+    return response.status === 202 ? null : response.json();
+  }
+  function rows(values) {
+    if (!values || !values.length) return;
+    const table = document.createElement('table');
+    for (const value of values) {
+      const row = table.insertRow();
+      row.insertCell().textContent = value.article;
+      row.insertCell().textContent = value.reason || (value.create ? 'Створення' : 'Оновлення');
+      row.insertCell().textContent = value.price ?? '';
+    }
+    reportNode.append(table);
+  }
+  async function refresh() {
+    current = await request('/api/state');
+    if (!edited) for (const key of settingsFields) {
+      const field = form.elements[key];
+      if (field.type === 'checkbox') field.checked = current.settings[key]; else field.value = current.settings[key];
+    }
+    const approved = current.settings.approved_banner === current.banner_version;
+    approve.disabled = approved || current.report.running;
+    document.querySelector('#approval').textContent = approved ? 'Поточний вигляд погоджено.' : 'Очікує погодження.';
+    document.querySelector('#apply').disabled = !approved || current.report.running;
+    document.querySelector('#preview').disabled = current.report.running;
+    reportNode.replaceChildren();
+    const last = current.report;
+    const result = last.result;
+    const info = document.createElement('p');
+    info.textContent = last.error || (!result ? (last.running ? 'Перевірка триває…' : 'Запусків ще не було.') :
+      (last.running ? 'Триває · ' : '') +
+      'Товарів у каталозі ' + result.catalog_size + ' · створення ' + result.create + ' · оновлення ' + result.update +
+      ' · пропущено ' + result.skipped + ' · підтверджено ' + result.verified + ' · помилок ' + result.errors.length);
+    if (last.error) info.className = 'error';
+    reportNode.append(info);
+    if (last.running && last.waiting_until) {
+      const retry = document.createElement('p');
+      const time = new Date(last.waiting_until).toLocaleTimeString('uk-UA', {
+        timeZone: 'Europe/Kyiv', hour: '2-digit', minute: '2-digit',
+      });
+      retry.textContent = 'Хорошоп обмежив кількість запитів. Наступна спроба о ' + time + ' за Києвом.';
+      reportNode.append(retry);
+    }
+    if (result) {
+      rows([...result.errors.slice(0, 30), ...result.examples, ...result.exclusions.slice(0, 30)]);
+      if (result.pending?.length) {
+        const heading = document.createElement('h3');
+        heading.textContent = 'Потребують доповнення (' + result.pending.length + ')';
+        reportNode.append(heading);
+        rows(result.pending);
+      }
+    }
+  }
+  async function action(callback, success) {
+    note.textContent = '';
+    note.className = 'notice';
+    try { await callback(); note.textContent = success; await refresh(); }
+    catch (error) { note.className = 'error'; note.textContent = error.message; }
+  }
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const values = {};
+    for (const key of settingsFields) {
+      const field = form.elements[key];
+      values[key] = field.type === 'checkbox' ? field.checked : field.type === 'number' ? field.valueAsNumber : field.value;
+    }
+    action(async () => { await request('/api/settings', 'PUT', values); edited = false; }, 'Збережено.');
+  });
+  approve.addEventListener('click', () => action(() => request('/api/banner/approve', 'POST', {version:current.banner_version}), 'Плашку погоджено.'));
+  for (const id of ['preview','apply']) document.querySelector('#'+id).addEventListener('click', () => {
+    const article = document.querySelector('#article').value.trim();
+    if (id === 'apply' && !window.confirm(article ? 'Застосувати зміни для цього артикула?' : 'Застосувати зміни для всього каталогу?')) return;
+    action(() => request('/api/run', 'POST', {article, apply:id === 'apply'}), 'Запущено.');
+  });
+  refresh().catch(error => { note.textContent = error.message; });
+  setInterval(() => refresh().catch(() => {}), 7000);
+</script>
+</html>

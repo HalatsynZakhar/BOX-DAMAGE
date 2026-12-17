@@ -1,0 +1,5 @@
+fastapi>=0.115,<1
+pillow>=10,<13
+requests>=2.32,<3
+tzdata
+uvicorn>=0.30,<1

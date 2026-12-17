@@ -1,0 +1,251 @@
+"""ATTOYS admin panel and the daily damaged-box reconciliation."""
+from contextlib import asynccontextmanager, closing
+from datetime import datetime, timedelta, timezone
+from hmac import compare_digest
+import json
+import sqlite3
+import logging
+from pathlib import Path
+import subprocess
+from threading import Event, Lock, Thread
+from zoneinfo import ZoneInfo
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, Response
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from pydantic import BaseModel, Field
+import uvicorn
+
+from banner import VERSION
+from mirror import CatalogError, DEFAULTS, Horoshop, PhotoStore, run_sync
+
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "data"
+PREFS = DATA / "box_settings.json"
+JOURNAL = DATA / "last_run.json"
+LEDGER = DATA / "photos.json"
+ZONE = ZoneInfo("Europe/Kyiv")
+LOG = logging.getLogger(__name__)
+LOCK = Lock()
+STOP = Event()
+WAKE = Event()
+AUTH = HTTPBasic(auto_error=False)
+
+
+def read_json(path, default=None):
+    if default is not None and not path.exists():
+        return default
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def store(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(path)
+
+
+def config():
+    return read_json(ROOT / "config.json", read_json(ROOT / "config.example.json"))
+
+
+def settings():
+    return {**DEFAULTS, **read_json(PREFS, {})}
+
+
+def promotion_galleries(runtime):
+    location = runtime.get("promotion_gallery_db")
+    if not location:
+        return {}
+    file = (ROOT / location).resolve()
+    if not file.is_file():
+        return {}
+    try:
+        with closing(sqlite3.connect(f"{file.as_uri()}?mode=ro", uri=True, timeout=5)) as database:
+            rows = database.execute(
+                "SELECT article_key, body FROM campaigns WHERE status IN ('starting','active','ending')"
+            )
+            return {article.upper(): json.loads(body) for article, body in rows}
+    except (OSError, sqlite3.Error, ValueError):
+        LOG.warning("Не вдалося прочитати основні фото активних акцій.", exc_info=True)
+        return {}
+
+
+def require_admin(request: Request, login: HTTPBasicCredentials | None = Depends(AUTH)):
+    password = config().get("admin_password")
+    if not (login and login.username == "admin" and isinstance(password, str) and password
+            and compare_digest(login.password.encode("utf-8"), password.encode("utf-8"))):
+        raise HTTPException(401, "Потрібна авторизація адміністратора", headers={"WWW-Authenticate": "Basic"})
+    origin = request.headers.get("origin")
+    if request.method != "GET" and origin and origin != f"{request.url.scheme}://{request.url.netloc}":
+        raise HTTPException(403, "Відкрийте панель на її серверній адресі")
+
+
+class Preferences(BaseModel):
+    percent: float = Field(ge=1, le=100)
+    display: bool
+    absence: str = Field(min_length=1, max_length=100)
+    inventory_mode: str
+    daily_hour: int = Field(ge=0, le=23)
+    enabled: bool
+    exclusions: str = Field(default="", max_length=100_000)
+
+
+class Job(BaseModel):
+    apply: bool = False
+    article: str = Field(default="", max_length=200)
+
+
+class Approval(BaseModel):
+    version: str
+
+
+def launch(apply, article="", scheduled=False):
+    if not LOCK.acquire(False):
+        raise HTTPException(409, "Перевірка вже триває.")
+    options = settings()
+    if apply and options["approved_banner"] != VERSION:
+        LOCK.release()
+        raise HTTPException(409, "Поточна плашка ще не погоджена.")
+    report = {"running": True, "apply": apply, "scheduled": scheduled, "article": article,
+              "started_at": datetime.now(timezone.utc).isoformat()}
+    store(JOURNAL, report)
+
+    def work():
+        try:
+            runtime = config()
+
+            def note_rate_limit(delay):
+                if delay:
+                    report["waiting_until"] = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+                else:
+                    report.pop("waiting_until", None)
+                store(JOURNAL, report)
+
+            shop = Horoshop(runtime, on_rate_limit=note_rate_limit)
+            images = PhotoStore(runtime, shop.base)
+            ledger = read_json(LEDGER, {})
+
+            def save_progress(result, photo_state):
+                store(LEDGER, photo_state)
+                report["result"] = result
+                store(JOURNAL, report)
+
+            report["result"] = run_sync(shop, images, options, ledger, apply=apply,
+                                        only=article, progress=save_progress,
+                                        promotion_galleries=promotion_galleries(runtime))
+        except Exception as error:
+            LOG.exception("Не вдалося завершити перевірку BOX-DMG")
+            report["error"] = str(error)
+        finally:
+            try:
+                report.update(running=False, finished_at=datetime.now(timezone.utc).isoformat())
+                store(JOURNAL, report)
+                if scheduled:
+                    store(DATA / "daily.json", {"date": datetime.now(ZONE).date().isoformat()})
+            finally:
+                LOCK.release()
+
+    Thread(target=work, name="box-dmg-sync", daemon=True).start()
+
+
+def scheduler():
+    while not STOP.is_set():
+        try:
+            options = settings()
+            today = datetime.now(ZONE)
+            last = read_json(DATA / "daily.json", {}).get("date")
+            if (options["enabled"] and options["approved_banner"] == VERSION
+                    and today.hour >= options["daily_hour"] and today.date().isoformat() != last
+                    and not LOCK.locked()):
+                launch(True, scheduled=True)
+        except Exception:
+            LOG.exception("Помилка планувальника")
+        WAKE.wait(30)
+        WAKE.clear()
+
+
+def revision():
+    try:
+        return subprocess.check_output(
+            ["git", "-c", f"safe.directory={ROOT.as_posix()}", "-C", str(ROOT), "rev-parse", "HEAD"],
+            text=True, stderr=subprocess.DEVNULL, timeout=3,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+REVISION = revision()
+
+
+@asynccontextmanager
+async def lifecycle(_):
+    STOP.clear()
+    Thread(target=scheduler, daemon=True, name="box-dmg-scheduler").start()
+    try:
+        yield
+    finally:
+        STOP.set()
+        WAKE.set()
+
+
+app = FastAPI(title="BOX-DAMAGE · ATTOYS", lifespan=lifecycle)
+ADMIN = [Depends(require_admin)]
+
+
+@app.get("/health")
+def health():
+    return {"service": "BOX-DAMAGE", "revision": REVISION, "status": "ok"}
+
+
+@app.get("/", dependencies=ADMIN)
+def dashboard():
+    return FileResponse(ROOT / "web.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/banner.jpg", dependencies=ADMIN)
+def banner_preview():
+    return FileResponse(ROOT / "banner-preview.jpg", media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/state", dependencies=ADMIN)
+def state():
+    report = read_json(JOURNAL, {})
+    if report.get("running") and not LOCK.locked():
+        report.update(running=False, error="Попередній запуск перервався. Можна повторити перевірку.")
+    return {"settings": settings(), "banner_version": VERSION, "report": report, "revision": REVISION}
+
+
+@app.put("/api/settings", dependencies=ADMIN)
+def save_settings(req: Preferences):
+    previous = settings()
+    if req.inventory_mode not in {"presence", "quantity"}:
+        raise HTTPException(422, "Невідомий режим обліку залишків.")
+    if req.enabled and previous["approved_banner"] != VERSION:
+        raise HTTPException(409, "Спочатку погодьте поточну плашку.")
+    new = {**previous, **req.model_dump(), "absence": req.absence.strip()}
+    if not new["absence"]:
+        raise HTTPException(422, "Вкажіть статус відсутності.")
+    store(PREFS, new)
+    WAKE.set()
+    return new
+
+
+@app.post("/api/banner/approve", dependencies=ADMIN)
+def approve_banner(req: Approval):
+    if req.version != VERSION:
+        raise HTTPException(409, "Версія плашки змінилася.")
+    store(PREFS, {**settings(), "approved_banner": VERSION})
+    return {"approved": VERSION}
+
+
+@app.post("/api/run", status_code=202, dependencies=ADMIN)
+def run(req: Job):
+    launch(req.apply, req.article.strip().upper())
+    return Response(status_code=202)
+
+
+if __name__ == "__main__":
+    server = config()
+    uvicorn.run(app, host=server["host"], port=server["port"])
