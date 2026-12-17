@@ -110,11 +110,21 @@ def launch(apply, article="", scheduled=False):
         raise HTTPException(409, "Поточна плашка ще не погоджена.")
     report = {"running": True, "apply": apply, "scheduled": scheduled, "article": article,
               "started_at": datetime.now(timezone.utc).isoformat()}
+    waiting_until = read_json(JOURNAL, {}).get("waiting_until")
+    retry_at = datetime.fromisoformat(waiting_until) if waiting_until else None
+    if retry_at and retry_at > datetime.now(timezone.utc):
+        report["waiting_until"] = waiting_until
     store(JOURNAL, report)
 
     def work():
         try:
             runtime = config()
+            if "waiting_until" in report:
+                wait = (retry_at - datetime.now(timezone.utc)).total_seconds()
+                if STOP.wait(max(0, wait)):
+                    return
+                report.pop("waiting_until")
+                store(JOURNAL, report)
 
             def note_rate_limit(delay):
                 if delay:

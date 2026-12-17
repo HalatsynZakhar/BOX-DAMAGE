@@ -17,7 +17,8 @@ from banner import VERSION, render_banner
 
 SUFFIX = "-BOX-DMG"
 PACKAGING = "stanUpakovki"
-INTACT = "Ціла упаковка"
+INTACT = "Нова упаковка"
+LEGACY_INTACT = "Ціла упаковка"
 DAMAGED = "Пошкоджена упаковка"
 IMPORT_BATCH_BYTES = 110_000
 LABELS = {"ua": DAMAGED, "ru": "Повреждённая упаковка"}
@@ -213,7 +214,7 @@ def plan_catalog(products, options, ledger, only=None, promotion_galleries=None)
             skip = "Артикул BOX-DMG вже існує в іншій групі"
         elif PACKAGING not in source:
             skip = "У шаблоні немає параметра «Стан упаковки»"
-        elif pack_value(source).strip().casefold() not in {"", INTACT.casefold(), "нова упаковка"}:
+        elif pack_value(source).strip().casefold() not in {"", INTACT.casefold(), LEGACY_INTACT.casefold()}:
             skip = "Задано інший стан упаковки"
         elif not child and (not source.get("title") or not source.get("parent")):
             skip = "Немає назви або розділу"
@@ -255,6 +256,26 @@ def plan_catalog(products, options, ledger, only=None, promotion_galleries=None)
             results.append(Plan(source, child, {"article": article + SUFFIX, **update}, original_update,
                                 images if refresh else [], signature, pending, price_pending))
     return results, skipped
+
+
+def availability(product):
+    return text_value(product.get("presence")) or "Статус не задано"
+
+
+def copy_coverage(products, article):
+    by_article = {row["article"].upper(): row for row in products}
+    groups = {}
+    for key, source in by_article.items():
+        display = str(source.get("article_for_display") or "").upper()
+        if is_damaged(source) or (article and article not in (key, display)):
+            continue
+        label = availability(source)
+        group = groups.setdefault(label, {"availability": label, "sources": 0, "linked": 0})
+        group["sources"] += 1
+        child = by_article.get(key + SUFFIX)
+        if child and str(child.get("parent_article") or "").upper() == key:
+            group["linked"] += 1
+    return groups
 
 
 class Horoshop:
@@ -393,6 +414,7 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
     plans = [plan for plan in candidates if len(plan.update) > 1 or plan.original_update or plan.images]
     pending = [{"article": plan.update["article"], "reason": "; ".join(plan.pending)}
                for plan in candidates if plan.pending]
+    coverage = copy_coverage(products, only)
     report = {
         "catalog_size": len(products), "create": sum(plan.destination is None for plan in plans),
         "update": sum(plan.destination is not None for plan in plans),
@@ -401,11 +423,14 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                       "price": plan.update.get("price"), "fields": sorted(plan.update)}
                      for plan in plans[:40]],
         "exclusions": exclusions[:80], "pending": pending,
+        "coverage": sorted(coverage.values(), key=lambda row: row["availability"]),
     }
     if not apply:
         return report
     if options["approved_banner"] != VERSION:
         raise CatalogError("Спочатку погодьте поточний вигляд плашки.")
+    if progress:
+        progress(report, ledger)
 
     def prepare(plan):
         entry = dict(plan.update)
@@ -439,9 +464,14 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
         originals = []
         for plan, entry, staged in prepared:
             observed = verified.get(entry["article"].upper())
-            checks = observed and pack_value(observed) == DAMAGED and (
+            linked = observed and (
                 str(observed.get("parent_article") or "").upper() == plan.source["article"].upper()
             )
+            if linked and plan.destination is None:
+                coverage[availability(plan.source)]["linked"] += 1
+            checks = linked and pack_value(observed) == DAMAGED
+            if checks and plan.original_update:
+                originals.append(plan.original_update)
             if checks and "mod_title" in entry:
                 checks = all(text_value(observed.get("mod_title"), language) == name
                              for language, name in entry["mod_title"].items())
@@ -474,8 +504,6 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                 staged.unlink(missing_ok=True)
             if "price" in entry and key in ledger:
                 ledger[key].pop("price_pending", None)
-            if plan.original_update:
-                originals.append(plan.original_update)
             report["verified"] += 1
         if originals:
             catalog.update(originals)
@@ -483,7 +511,7 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                 [entry["article"] for entry in originals])}
             for entry in originals:
                 if pack_value(verified_originals.get(entry["article"].upper(), {})) != INTACT:
-                    report["errors"].append({"article": entry["article"], "reason": "Хорошоп не підтвердив «Ціла упаковка»"})
+                    report["errors"].append({"article": entry["article"], "reason": f"Хорошоп не підтвердив «{INTACT}»"})
         if progress:
             progress(report, ledger)
     return report

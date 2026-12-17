@@ -69,8 +69,9 @@
   <h2 id="guide-title">Як працює BOX-DAMAGE</h2>
   <section>
     <h3>Артикул і стан упаковки</h3>
-    <p>Для оригіналу зберігаються внутрішній артикул, артикул вітрини та назва. Його стан упаковки — «Ціла упаковка». Копія отримує внутрішній артикул оригіналу з суфіксом <code>-BOX-DMG</code> і посилається на оригінал через батьківський артикул. Артикул на вітрині залишається той самий. Назва модифікації та параметр «Стан упаковки» копії містять «Пошкоджена упаковка».</p>
+    <p>Для оригіналу зберігаються внутрішній артикул, артикул вітрини та назва. Його стан упаковки — «Нова упаковка». Копія отримує внутрішній артикул оригіналу з суфіксом <code>-BOX-DMG</code> і посилається на оригінал через батьківський артикул. Артикул на вітрині залишається той самий. Назва модифікації та параметр «Стан упаковки» копії містять «Пошкоджена упаковка».</p>
     <p>Звичайні характеристики, назва, описи, категорії та фото беруться з оригіналу. Щоденна звірка створює відсутні копії й оновлює поля, що змінилися. Ціни, видимість, наявність і залишки наявних повністю налаштованих копій ведуться окремо.</p>
+    <p>Перевірка охоплює всі статуси наявності оригіналів. У звіті «Покриття за наявністю оригіналу» видно кількість оригіналів і скільки з них уже мають пов’язану копію.</p>
   </section>
   <section>
     <h3>Ціна, наявність і залишки</h3>
@@ -138,6 +139,28 @@
     }
     reportNode.append(table);
   }
+  function coverage(values) {
+    if (!values?.length) return;
+    const heading = document.createElement('h3');
+    heading.textContent = 'Покриття за наявністю оригіналу';
+    const table = document.createElement('table');
+    table.setAttribute('aria-label', heading.textContent);
+    const header = table.createTHead().insertRow();
+    for (const label of ['Статус оригіналу', 'Оригіналів', 'Мають копію']) {
+      const cell = document.createElement('th');
+      cell.scope = 'col';
+      cell.textContent = label;
+      header.append(cell);
+    }
+    const body = table.createTBody();
+    for (const value of values) {
+      const row = body.insertRow();
+      row.insertCell().textContent = value.availability;
+      row.insertCell().textContent = value.sources;
+      row.insertCell().textContent = value.linked;
+    }
+    reportNode.append(heading, table);
+  }
   async function refresh() {
     current = await request('/api/state');
     if (!edited) for (const key of settingsFields) {
@@ -168,6 +191,7 @@
       reportNode.append(retry);
     }
     if (result) {
+      coverage(result.coverage);
       rows([...result.errors.slice(0, 30), ...result.examples, ...result.exclusions.slice(0, 30)]);
       if (result.pending?.length) {
         const heading = document.createElement('h3');

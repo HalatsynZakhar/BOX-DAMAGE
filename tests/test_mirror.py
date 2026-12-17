@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from mirror import DEFAULTS, PACKAGING, Horoshop, changes_between, initial_price, plan_catalog
+from mirror import DEFAULTS, PACKAGING, Horoshop, changes_between, copy_coverage, initial_price, plan_catalog
 
 
 def source(article="A", parent=None):
@@ -20,7 +20,7 @@ class MirrorTests(unittest.TestCase):
         plans, skipped = plan_catalog([parent], DEFAULTS, {})
         self.assertFalse(skipped)
         plan = plans[0]
-        self.assertEqual(plan.original_update, {"article": "A", PACKAGING: "Ціла упаковка"})
+        self.assertEqual(plan.original_update, {"article": "A", PACKAGING: "Нова упаковка"})
         self.assertEqual(plan.update["article"], "A-BOX-DMG")
         self.assertEqual(plan.update["parent_article"], "A")
         self.assertEqual(plan.update["price"], 2334)
@@ -31,12 +31,32 @@ class MirrorTests(unittest.TestCase):
         self.assertTrue(plan.update["mod_title"]["ua"].endswith("Пошкоджена упаковка"))
         self.assertNotIn("mod_title", plan.original_update)
 
-    def test_existing_intact_dictionary_value_is_recognized(self):
+    def test_current_intact_dictionary_value_remains_assigned(self):
         parent = source()
-        parent[PACKAGING] = {"id": 1, "value": {"ua": "Ціла упаковка", "ru": "Целая упаковка"}}
+        parent[PACKAGING] = {"id": 1, "value": {"ua": "Нова упаковка", "ru": "Новая упаковка"}}
         plans, skipped = plan_catalog([parent], DEFAULTS, {})
         self.assertFalse(skipped)
         self.assertEqual(plans[0].original_update, {})
+
+    def test_legacy_intact_value_is_upgraded_without_changing_product_name(self):
+        parent = {**source(), PACKAGING: {"id": 1, "value": {"ua": "Ціла упаковка"}}}
+        plans, skipped = plan_catalog([parent], DEFAULTS, {})
+        self.assertFalse(skipped)
+        self.assertEqual(plans[0].original_update, {"article": "A", PACKAGING: "Нова упаковка"})
+
+    def test_both_availability_statuses_are_planned_and_reported(self):
+        available = {**source(), "presence": {"value": {"ua": "В наявності"}}}
+        unavailable = {**source("B"), "presence": {"value": {"ua": "Немає в наявності"}}}
+        plans, skipped = plan_catalog([available, unavailable], DEFAULTS, {})
+        self.assertFalse(skipped)
+        self.assertEqual({plan.update["article"] for plan in plans}, {"A-BOX-DMG", "B-BOX-DMG"})
+        self.assertTrue(all(plan.original_update[PACKAGING] == "Нова упаковка" for plan in plans))
+
+        copy = {**unavailable, "article": "B-BOX-DMG", "parent_article": "B"}
+        coverage = copy_coverage([available, unavailable, copy], None)
+        self.assertEqual(coverage["В наявності"]["linked"], 0)
+        self.assertEqual(coverage["Немає в наявності"]["linked"], 1)
+        self.assertEqual(coverage["Немає в наявності"]["sources"], 1)
 
     def test_sticker_order_does_not_trigger_updates(self):
         parent = {**source(), "icons": [{"id": 3, "value": "Новинка"}, {"id": 4, "value": "Акція"}]}
