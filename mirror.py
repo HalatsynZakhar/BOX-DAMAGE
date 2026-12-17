@@ -163,7 +163,6 @@ class Plan:
     source: dict
     destination: dict | None
     update: dict
-    original_update: dict
     images: list[str]
     photo_signature: str
     pending: list[str]
@@ -181,10 +180,35 @@ def product_images(source, promotion):
     return images if isinstance(images, list) and all(isinstance(link, str) for link in images) else []
 
 
-def plan_catalog(products, options, ledger, only=None, promotion_galleries=None):
+def index_catalog(products):
     index = {row["article"].upper(): row for row in products if row.get("article")}
     if len(index) != len(products):
         raise CatalogError("У каталозі є відсутні або дубльовані внутрішні артикули.")
+    return index
+
+
+def matches_article(product, article):
+    return not article or article in (product["article"].upper(), str(product.get("article_for_display") or "").upper())
+
+
+def packaging_updates(products, only=None):
+    updates = []
+    for product in products:
+        if not matches_article(product, only):
+            continue
+        existing = pack_value(product).strip().casefold()
+        if not existing:
+            expected = DAMAGED if is_damaged(product) else INTACT
+        elif existing == LEGACY_INTACT.casefold() and not is_damaged(product):
+            expected = INTACT
+        else:
+            continue
+        updates.append({"article": product["article"], PACKAGING: expected})
+    return updates
+
+
+def plan_catalog(products, options, ledger, only=None, promotion_galleries=None):
+    index = index_catalog(products)
     groups = Counter(
         str(row.get("parent_article") or "").upper()
         for row in products
@@ -196,7 +220,7 @@ def plan_catalog(products, options, ledger, only=None, promotion_galleries=None)
     results, skipped = [], []
     for key, source in index.items():
         display = str(source.get("article_for_display") or "").upper()
-        if only and only not in (key, display):
+        if not matches_article(source, only):
             continue
         if is_damaged(source):
             continue
@@ -248,12 +272,11 @@ def plan_catalog(products, options, ledger, only=None, promotion_galleries=None)
         if not child or pack_value(child) != DAMAGED:
             update[PACKAGING] = DAMAGED
 
-        original_update = {} if pack_value(source) == INTACT else {"article": article, PACKAGING: INTACT}
         signature = hashlib.sha256(json.dumps([VERSION, images], ensure_ascii=False).encode()).hexdigest()
         refresh = images and (not child or previous.get("signature") != signature
                               or not child.get("images") or child["images"][0] != previous.get("first"))
-        if update or original_update or refresh or pending:
-            results.append(Plan(source, child, {"article": article + SUFFIX, **update}, original_update,
+        if update or refresh or pending:
+            results.append(Plan(source, child, {"article": article + SUFFIX, **update},
                                 images if refresh else [], signature, pending, price_pending))
     return results, skipped
 
@@ -266,8 +289,7 @@ def copy_coverage(products, article):
     by_article = {row["article"].upper(): row for row in products}
     groups = {}
     for key, source in by_article.items():
-        display = str(source.get("article_for_display") or "").upper()
-        if is_damaged(source) or (article and article not in (key, display)):
+        if is_damaged(source) or not matches_article(source, article):
             continue
         label = availability(source)
         group = groups.setdefault(label, {"availability": label, "sources": 0, "linked": 0})
@@ -341,7 +363,7 @@ class Horoshop:
                                + (f" {message}" if message else ""))
         return response.get("response") or {}
 
-    def catalog(self, articles=None):
+    def catalog(self, articles=None, *, fields=None):
         result = []
         limit = 500
         offset = 0
@@ -349,6 +371,8 @@ class Horoshop:
             params = {"limit": limit, "offset": offset}
             if articles is not None:
                 params["expr"] = {"article": articles}
+            if fields:
+                params["includedParams"] = list(fields)
             data = self.call("catalog/export", params)
             rows = data.get("products", [])
             if not isinstance(rows, list):
@@ -410,25 +434,56 @@ class PhotoStore:
 
 def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progress=None, promotion_galleries=None):
     products = catalog.catalog()
-    candidates, exclusions = plan_catalog(products, options, ledger, only, promotion_galleries)
-    plans = [plan for plan in candidates if len(plan.update) > 1 or plan.original_update or plan.images]
-    pending = [{"article": plan.update["article"], "reason": "; ".join(plan.pending)}
-               for plan in candidates if plan.pending]
+    by_article = index_catalog(products)
+    packaging = packaging_updates(products, only)
     coverage = copy_coverage(products, only)
     report = {
-        "catalog_size": len(products), "create": sum(plan.destination is None for plan in plans),
+        "catalog_size": len(products), "create": 0, "update": 0,
+        "skipped": 0, "verified": 0, "errors": [], "apply": apply,
+        "packaging": {"planned": len(packaging), "verified": 0, "failed": 0},
+        "coverage": sorted(coverage.values(), key=lambda row: row["availability"]),
+    }
+    unconfirmed = set()
+    if apply:
+        if options["approved_banner"] != VERSION:
+            raise CatalogError("Спочатку погодьте поточний вигляд плашки.")
+        if progress:
+            progress(report, ledger)
+        for offset in range(0, len(packaging), 200):
+            updates = packaging[offset:offset + 200]
+            catalog.update(updates)
+            observed = {row["article"].upper(): row for row in catalog.catalog(
+                [row["article"] for row in updates], fields=[PACKAGING])}
+            for row in updates:
+                key = row["article"].upper()
+                actual = observed.get(key, {})
+                if pack_value(actual).strip().casefold() == row[PACKAGING].casefold():
+                    by_article[key][PACKAGING] = actual[PACKAGING]
+                    report["packaging"]["verified"] += 1
+                else:
+                    unconfirmed.add(key)
+                    report["packaging"]["failed"] += 1
+                    report["errors"].append({"article": row["article"],
+                                             "reason": f"Хорошоп не підтвердив стан упаковки «{row[PACKAGING]}»"})
+            if progress:
+                progress(report, ledger)
+
+    candidates, exclusions = plan_catalog(products, options, ledger, only, promotion_galleries)
+    plans = [plan for plan in candidates if plan.source["article"].upper() not in unconfirmed
+             and (len(plan.update) > 1 or plan.images)]
+    report.update({
+        "create": sum(plan.destination is None for plan in plans),
         "update": sum(plan.destination is not None for plan in plans),
-        "skipped": len(exclusions), "verified": 0, "errors": [], "apply": apply,
+        "skipped": len(exclusions),
         "examples": [{"article": plan.update["article"], "create": plan.destination is None,
                       "price": plan.update.get("price"), "fields": sorted(plan.update)}
                      for plan in plans[:40]],
-        "exclusions": exclusions[:80], "pending": pending,
-        "coverage": sorted(coverage.values(), key=lambda row: row["availability"]),
-    }
+        "exclusions": exclusions[:80],
+        "pending": [{"article": plan.update["article"], "reason": "; ".join(plan.pending)}
+                    for plan in candidates if plan.pending],
+    })
     if not apply:
         return report
-    if options["approved_banner"] != VERSION:
-        raise CatalogError("Спочатку погодьте поточний вигляд плашки.")
     if progress:
         progress(report, ledger)
 
@@ -461,7 +516,6 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
             catalog.update(entries)
         verified = {row["article"].upper(): row for row in catalog.catalog(
             [entry["article"] for _, entry, _ in prepared])}
-        originals = []
         for plan, entry, staged in prepared:
             observed = verified.get(entry["article"].upper())
             linked = observed and (
@@ -470,8 +524,6 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
             if linked and plan.destination is None:
                 coverage[availability(plan.source)]["linked"] += 1
             checks = linked and pack_value(observed) == DAMAGED
-            if checks and plan.original_update:
-                originals.append(plan.original_update)
             if checks and "mod_title" in entry:
                 checks = all(text_value(observed.get("mod_title"), language) == name
                              for language, name in entry["mod_title"].items())
@@ -505,13 +557,6 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
             if "price" in entry and key in ledger:
                 ledger[key].pop("price_pending", None)
             report["verified"] += 1
-        if originals:
-            catalog.update(originals)
-            verified_originals = {row["article"].upper(): row for row in catalog.catalog(
-                [entry["article"] for entry in originals])}
-            for entry in originals:
-                if pack_value(verified_originals.get(entry["article"].upper(), {})) != INTACT:
-                    report["errors"].append({"article": entry["article"], "reason": f"Хорошоп не підтвердив «{INTACT}»"})
         if progress:
             progress(report, ledger)
     return report

@@ -1,7 +1,9 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from mirror import DEFAULTS, PACKAGING, Horoshop, changes_between, copy_coverage, initial_price, plan_catalog
+from banner import VERSION
+from mirror import (DEFAULTS, PACKAGING, Horoshop, changes_between, copy_coverage,
+                    initial_price, packaging_updates, plan_catalog, run_sync)
 
 
 def source(article="A", parent=None):
@@ -20,7 +22,6 @@ class MirrorTests(unittest.TestCase):
         plans, skipped = plan_catalog([parent], DEFAULTS, {})
         self.assertFalse(skipped)
         plan = plans[0]
-        self.assertEqual(plan.original_update, {"article": "A", PACKAGING: "Нова упаковка"})
         self.assertEqual(plan.update["article"], "A-BOX-DMG")
         self.assertEqual(plan.update["parent_article"], "A")
         self.assertEqual(plan.update["price"], 2334)
@@ -29,20 +30,15 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(plan.update[PACKAGING], "Пошкоджена упаковка")
         self.assertEqual(plan.update["characteristics"], {"material": "ABS"})
         self.assertTrue(plan.update["mod_title"]["ua"].endswith("Пошкоджена упаковка"))
-        self.assertNotIn("mod_title", plan.original_update)
 
     def test_current_intact_dictionary_value_remains_assigned(self):
         parent = source()
         parent[PACKAGING] = {"id": 1, "value": {"ua": "Нова упаковка", "ru": "Новая упаковка"}}
-        plans, skipped = plan_catalog([parent], DEFAULTS, {})
-        self.assertFalse(skipped)
-        self.assertEqual(plans[0].original_update, {})
+        self.assertEqual(packaging_updates([parent]), [])
 
     def test_legacy_intact_value_is_upgraded_without_changing_product_name(self):
         parent = {**source(), PACKAGING: {"id": 1, "value": {"ua": "Ціла упаковка"}}}
-        plans, skipped = plan_catalog([parent], DEFAULTS, {})
-        self.assertFalse(skipped)
-        self.assertEqual(plans[0].original_update, {"article": "A", PACKAGING: "Нова упаковка"})
+        self.assertEqual(packaging_updates([parent]), [{"article": "A", PACKAGING: "Нова упаковка"}])
 
     def test_both_availability_statuses_are_planned_and_reported(self):
         available = {**source(), "presence": {"value": {"ua": "В наявності"}}}
@@ -50,13 +46,55 @@ class MirrorTests(unittest.TestCase):
         plans, skipped = plan_catalog([available, unavailable], DEFAULTS, {})
         self.assertFalse(skipped)
         self.assertEqual({plan.update["article"] for plan in plans}, {"A-BOX-DMG", "B-BOX-DMG"})
-        self.assertTrue(all(plan.original_update[PACKAGING] == "Нова упаковка" for plan in plans))
+        self.assertEqual(len(packaging_updates([available, unavailable])), 2)
 
         copy = {**unavailable, "article": "B-BOX-DMG", "parent_article": "B"}
         coverage = copy_coverage([available, unavailable, copy], None)
         self.assertEqual(coverage["В наявності"]["linked"], 0)
         self.assertEqual(coverage["Немає в наявності"]["linked"], 1)
         self.assertEqual(coverage["Немає в наявності"]["sources"], 1)
+
+    def test_backfill_repairs_grouped_and_excluded_items_without_waiting_for_copies(self):
+        parent = {**source(), "images": [], "price_old": None}
+        del parent[PACKAGING]
+        sibling = {**source("B", "A"), "presence": "Немає в наявності"}
+        damaged = source("B-BOX-DMG", "B")
+        untouched = {**source("C"), PACKAGING: {"id": 3, "value": {"ua": "Інший стан"}}}
+        products = [parent, sibling, damaged, untouched]
+        updates = [
+            {"article": "A", PACKAGING: "Нова упаковка"},
+            {"article": "B", PACKAGING: "Нова упаковка"},
+            {"article": "B-BOX-DMG", PACKAGING: "Пошкоджена упаковка"},
+        ]
+        observed = [{**row, PACKAGING: {"value": {"ua": row[PACKAGING]}}} for row in updates]
+        shop = Mock()
+        shop.catalog.side_effect = [products, observed]
+        photos = Mock()
+        report = run_sync(shop, photos, {**DEFAULTS, "exclusions": "A", "approved_banner": VERSION}, {}, apply=True)
+
+        shop.update.assert_called_once_with(updates)
+        shop.catalog.assert_called_with(["A", "B", "B-BOX-DMG"], fields=[PACKAGING])
+        photos.stage.assert_not_called()
+        self.assertEqual(report["packaging"], {"planned": 3, "verified": 3, "failed": 0})
+        self.assertEqual(report["create"], 0)
+
+    def test_unconfirmed_packaging_blocks_only_the_dependent_copy(self):
+        shop = Mock()
+        shop.catalog.side_effect = [[source()], [source()]]
+        photos = Mock()
+        report = run_sync(shop, photos, {**DEFAULTS, "approved_banner": VERSION}, {}, apply=True)
+        self.assertEqual(report["packaging"], {"planned": 1, "verified": 0, "failed": 1})
+        self.assertEqual(report["errors"][0]["article"], "A")
+        self.assertEqual(report["create"], 0)
+        photos.stage.assert_not_called()
+
+    def test_preview_reports_blank_values_without_writing_them(self):
+        shop = Mock()
+        shop.catalog.return_value = [source()]
+        report = run_sync(shop, Mock(), DEFAULTS, {})
+        self.assertEqual(report["packaging"], {"planned": 1, "verified": 0, "failed": 0})
+        self.assertEqual(report["create"], 1)
+        shop.update.assert_not_called()
 
     def test_sticker_order_does_not_trigger_updates(self):
         parent = {**source(), "icons": [{"id": 3, "value": "Новинка"}, {"id": 4, "value": "Акція"}]}
