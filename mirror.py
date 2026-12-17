@@ -112,12 +112,14 @@ def changes_between(original, child):
     expected = content(original)
     current = content(child)
     changes = {key: value for key, value in expected.items() if current.get(key) != value}
-    # Horoshop can export the same set of stickers in a different order after import.
-    if "icons" in changes and all(isinstance(value, list) for value in (expected["icons"], current.get("icons"))):
-        def sticker_keys(values):
-            return Counter(json.dumps(value, sort_keys=True, ensure_ascii=False) for value in values)
-        if sticker_keys(expected["icons"]) == sticker_keys(current["icons"]):
-            del changes["icons"]
+    # Horoshop can reorder stickers and additional categories after import.
+    def unordered(values):
+        return Counter(json.dumps(value, sort_keys=True, ensure_ascii=False) for value in values)
+
+    for field in ("icons", "alt_parent"):
+        if field in changes and isinstance(expected[field], list) and isinstance(current.get(field), list):
+            if unordered(expected[field]) == unordered(current[field]):
+                del changes[field]
     if "characteristics" in expected:
         wanted = expected["characteristics"]
         previous = current.get("characteristics", {})

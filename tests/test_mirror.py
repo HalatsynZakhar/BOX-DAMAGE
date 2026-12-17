@@ -45,6 +45,11 @@ class MirrorTests(unittest.TestCase):
         child["icons"] = parent["icons"][:1]
         self.assertIn("icons", changes_between(parent, child))
 
+    def test_additional_category_order_does_not_trigger_updates(self):
+        parent = {**source(), "alt_parent": [{"id": 1097}, {"id": 1175}]}
+        child = {**parent, "alt_parent": list(reversed(parent["alt_parent"]))}
+        self.assertNotIn("alt_parent", changes_between(parent, child))
+
     def test_import_splits_utf8_payload_without_reordering_products(self):
         shop = object.__new__(Horoshop)
         shop.call = Mock()
