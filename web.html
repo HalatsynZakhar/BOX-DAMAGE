@@ -44,6 +44,7 @@
       <label class="check"><input name="enabled" type="checkbox"> Автоматично звіряти каталог і ціни</label>
       <div><button class="primary">Зберегти</button></div>
     </form>
+    <p><a href="#isolated-fields">Ізольовані поля копії</a></p>
   </section>
   <section class="card"><h2>Плашка 1500 × 1500</h2>
     <div class="banner-previews">
@@ -57,6 +58,24 @@
     <button id="approve" type="button">Погодити цей вигляд</button>
   </section>
 </div>
+<section class="card" id="isolated-fields" aria-labelledby="isolated-title">
+  <h2 id="isolated-title">Ізольовані поля копії BOX-DMG</h2>
+  <p>Під час кожної повної звірки з записом решта доступних для імпорту полів повторюють оригінал.
+    Це стосується «Старої ціни», MONO, B2B, характеристик і фото після першого.</p>
+  <table>
+    <thead><tr><th scope="col">Поле</th><th scope="col">Правило для копії</th></tr></thead>
+    <tbody id="isolated-field-rows"></tbody>
+  </table>
+  <p>Оптові пороги (<code>wholesale_prices</code>) завжди вимкнені. Залишки та пов’язані поля надходять з обміну 1С.</p>
+  <details>
+    <summary>Складські та службові поля</summary>
+    <p id="inventory-fields"></p>
+    <p>Батьківський артикул (<code>parent_article</code>) посилається на оригінал.
+      URL, аліас і дату створення веде Хорошоп. Відносна знижка залежить від роздрібної ціни копії.
+      Аксесуари та подарунки звіряються через поля <code>accessories</code> і <code>gifts</code>.
+      Загальний артикул звіряється як характеристика товару.</p>
+  </details>
+</section>
 <section class="card">
   <h2>Перевірка каталогу</h2>
   <label>Артикул для ручного запуску<input id="article" placeholder="Порожньо — весь каталог"></label>
@@ -84,7 +103,7 @@
       <thead><tr><th scope="col">Правило</th><th scope="col">Поля</th></tr></thead>
       <tbody>
         <tr><td>Копія повторює оригінал</td><td>Артикул вітрини, назва товару і назва модифікації, описи та SEO усіма мовами, категорії, бренд, характеристики, колір, GTIN, MPN, гарантія, стікери, аксесуари, подарунки, налаштування маркетплейсів, замовлення, доставки й оплати, спільна галерея, огляд 360 та решта фото у вихідному порядку.</td></tr>
-        <tr><td>Власні значення копії</td><td>Внутрішній артикул із <code>-BOX-DMG</code>, «Пошкоджена упаковка», перше фото з плашкою, видимість і наявність.</td></tr>
+        <tr><td>Власні значення копії</td><td>Роздрібна ціна, видимість, статус наявності, внутрішній артикул із <code>-BOX-DMG</code>, «Пошкоджена упаковка» і перше фото з плашкою. <a href="#isolated-fields">Ізольовані поля в налаштуваннях</a></td></tr>
         <tr><td>Ціни та облік</td><td>«Стара ціна» та рівні MONO і B2B повторюють оригінал. Окрема роздрібна ціна встановлюється один раз із РРЦ. Оптові пороги на копії вимкнені. Залишки та складські поля надходять з 1С.</td></tr>
         <tr><td>Поля Хорошопу</td><td>Дату створення, URL, аліас та похідні від цін поля формує платформа. Батьківський артикул посилається на оригінал.</td></tr>
       </tbody>
@@ -130,6 +149,7 @@
     document.querySelector('#guide').hidden = !help;
     document.querySelector('#catalog-tab').setAttribute('aria-current', help ? 'false' : 'page');
     document.querySelector('#guide-tab').setAttribute('aria-current', help ? 'page' : 'false');
+    if (window.location.hash === '#isolated-fields') document.querySelector('#isolated-fields').scrollIntoView();
   }
   window.addEventListener('hashchange', showTab);
   showTab();
@@ -182,8 +202,22 @@
     }
     reportNode.append(heading, table);
   }
+  function showFieldPolicy(policy) {
+    const body = document.querySelector('#isolated-field-rows');
+    body.replaceChildren();
+    for (const [field, [label, rule]] of Object.entries(policy.isolated)) {
+      const row = body.insertRow();
+      const name = row.insertCell();
+      const code = document.createElement('code');
+      code.textContent = field;
+      name.append(label + ' ', code);
+      row.insertCell().textContent = rule;
+    }
+    document.querySelector('#inventory-fields').textContent = policy.inventory.join(', ');
+  }
   async function refresh() {
     current = await request('/api/state');
+    if (!document.querySelector('#isolated-field-rows').rows.length) showFieldPolicy(current.field_policy);
     if (!edited) for (const key of settingsFields) {
       const field = form.elements[key];
       if (field.type === 'checkbox') field.checked = current.settings[key]; else field.value = current.settings[key];

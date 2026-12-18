@@ -26,20 +26,27 @@ DAMAGED = "Пошкоджена упаковка"
 IMPORT_BATCH_BYTES = 110_000
 EXPORT_HUB_URL = "http://127.0.0.1:8111"
 EXPORT_HUB_MAX_AGE = 600
-STOCK_KEYS = {"stock", "stockparent", "stockboxdmg", "availability", "quantity", "residues", "instockforprom"}
+ISOLATED_FIELDS = {
+    "price": ("Роздрібна ціна на вітрині", "Встановлюється з РРЦ під час створення або після появи відсутньої РРЦ."),
+    "display_in_showcase": ("Відображення на вітрині", "Копія має власний статус відображення."),
+    "presence": ("Статус наявності", "Копія має власний статус наявності."),
+    "article": ("Внутрішній артикул", f"Артикул оригіналу із суфіксом {SUFFIX}."),
+    PACKAGING: ("Стан упаковки", f"Для копії встановлюється «{DAMAGED}»."),
+    "images[0]": ("Перше фото", "Фото оригіналу з червоною плашкою. Фото з другої позиції повторюють оригінал."),
+}
+INVENTORY_FIELDS = ("stock", "stock_parent", "stockBoxDmg", "availability", "quantity", "residues", "in_stock_for_prom")
 MIRRORED_PRICE_FIELDS = {"price_old", "price_levels"}
 PRICE_FIELDS = ("parent_article", "price_old", "price_levels", "wholesale_prices")
 LOCALIZED = {"title", "mod_title", "description", "short_description", "marketplace_description",
              "h1_title", "seo_title", "seo_description", "seo_keywords", "countdown_description"}
 GALLERIES = ("gallery_common", "gallery_360")
 ORDER_FIELDS = ("minimal_order", "multiplicity")
-SYSTEM = {
-    PACKAGING, "article", "parent_article", "display_in_showcase", "presence",
-    "images", *GALLERIES, "characteristics", "creation_time", "discount", "link", "slug",
+EXPORT_METADATA = {
+    "creation_time", "discount", "link", "slug",
     "bind_accessories", "bind_accessories_categories", "bind_gifts", "bind_gifts_categories",
     "general_article_number", "is_box_damaged", "variant_group", "has_variants", "stock_mismatch",
 }
-# The API catalog also returns integration-specific operational fields.
+HANDLED_FIELDS = {"parent_article", "images", *GALLERIES, "characteristics", "wholesale_prices"}
 DEFAULTS = {
     "percent": 50, "display": False, "absence": "Немає в наявності",
     "inventory_mode": "presence", "daily_hour": 3, "enabled": False,
@@ -55,6 +62,9 @@ def clean_key(value):
     return str(value).strip().lower().replace("_", "")
 
 
+INVENTORY_KEYS = frozenset(map(clean_key, INVENTORY_FIELDS))
+
+
 def text_value(value, language="ua"):
     if isinstance(value, dict):
         return text_value(value.get(language) or value.get("ua") or value.get("ru") or value.get("value"), language)
@@ -67,11 +77,6 @@ def pack_value(product):
 
 def is_damaged(product):
     return str(product.get("article") or "").upper().endswith(SUFFIX) or pack_value(product).casefold() == DAMAGED.casefold()
-
-
-def is_operational(name):
-    name = clean_key(name)
-    return name in STOCK_KEYS or "price" in name
 
 
 def api_value(value):
@@ -109,7 +114,8 @@ def content(product):
     out = {}
     fields = {"countdown_end_time": "", "price_old": 0, "price_levels": [], **product}
     for name, value in fields.items():
-        if name in SYSTEM or (is_operational(name) and name not in MIRRORED_PRICE_FIELDS):
+        if (name in ISOLATED_FIELDS or name in EXPORT_METADATA or name in HANDLED_FIELDS
+                or clean_key(name) in INVENTORY_KEYS):
             continue
         if value is None:
             value = ""
@@ -131,7 +137,7 @@ def content(product):
             out[name] = api_value(value)
     if isinstance(product.get("characteristics"), dict):
         out["characteristics"] = {name: api_value(value) for name, value in product["characteristics"].items()
-                                  if not is_operational(name)}
+                                  if clean_key(name) not in INVENTORY_KEYS and clean_key(name) != clean_key(PACKAGING)}
     return out
 
 
@@ -140,6 +146,23 @@ def changes_between(original, child):
     current = content(child)
     changes = {key: value for key, value in expected.items()
                if current.get(key, "") != value}
+    empty = {list: [], bool: False, int: 0, float: 0}
+    for field in current.keys() - expected.keys() - LOCALIZED - {"characteristics"}:
+        value = current[field]
+        if value not in ("", None, [], {}, False, 0):
+            changes[field] = empty.get(type(value), "")
+    for field in LOCALIZED & current.keys():
+        previous, wanted = current[field], expected.get(field, "")
+        if isinstance(previous, dict) and isinstance(wanted, (dict, str)) and wanted != previous:
+            if wanted and not isinstance(wanted, dict):
+                continue
+            localized = {**dict.fromkeys(previous, ""), **(wanted or {})}
+            if localized != previous:
+                changes[field] = localized
+            else:
+                changes.pop(field, None)
+        elif field not in expected and previous:
+            changes[field] = ""
     if "short_description" in changes:
         def line_wrapping(value):
             if isinstance(value, dict):
@@ -149,15 +172,15 @@ def changes_between(original, child):
                 return value
             return re.sub(r"\r\n?|\n", " ", value)
 
-        if line_wrapping(expected["short_description"]) == line_wrapping(current.get("short_description")):
+        if line_wrapping(changes["short_description"]) == line_wrapping(current.get("short_description")):
             del changes["short_description"]
     # Horoshop can reorder selections without changing their membership.
     def unordered(values):
         return Counter(json.dumps(value, sort_keys=True, ensure_ascii=False) for value in values)
 
     for field in ("icons", "alt_parent", "accessories", "gifts"):
-        if field in changes and isinstance(expected[field], list) and isinstance(current.get(field), list):
-            if unordered(expected[field]) == unordered(current[field]):
+        if field in changes and isinstance(changes[field], list) and isinstance(current.get(field), list):
+            if unordered(changes[field]) == unordered(current[field]):
                 del changes[field]
     if "characteristics" in expected or "characteristics" in current:
         wanted = expected.get("characteristics", {})
@@ -325,6 +348,8 @@ def plan_catalog(products, options, ledger, only=None, promotion_galleries=None)
         signature = hashlib.sha256(encode_json([VERSION, banner_source, images])).hexdigest()
         refresh = banner_source and (not child or previous.get("signature") != signature
                                      or child.get("images") != previous.get("gallery"))
+        if not images and source.get("images") == [] and child and len(child.get("images") or []) > 1:
+            update["images"] = {"links": child["images"][:1], "override": True}
         if update or refresh or pending:
             results.append(Plan(source, child, {"article": article + SUFFIX, **update},
                                 images if refresh else [], banner_source, signature, pending, price_pending))
@@ -705,11 +730,13 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
     for offset in range(0, len(plans), 25):
         batch = plans[offset:offset + 25]
         prepared = []
+        photo_failures = set()
         with ThreadPoolExecutor(max_workers=4) as executor:
             for plan, entry, staged, error in executor.map(prepare, batch):
                 if error is not None:
-                    report["errors"].append({"article": entry["article"], "reason": error})
-                else:
+                    photo_failures.add(entry["article"])
+                    report["errors"].append({"article": entry["article"], "reason": f"Перше фото. {error}"})
+                if error is None or len(entry) > 1:
                     prepared.append((plan, entry, staged))
         if not prepared:
             if progress:
@@ -774,6 +801,8 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                 expected["gallery_common"] = plan.source.get("gallery_common") or []
             if staged:
                 expected["images"] = [staged, *plan.images[1:]]
+            elif "images" in entry:
+                expected["images"] = entry["images"].get("links", [])
             failed = {}
             for field, links in expected.items():
                 try:
@@ -785,7 +814,7 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
 
         with ThreadPoolExecutor(max_workers=4) as executor:
             media_errors = list(executor.map(verify_media, prepared))
-        retry = [item for item, errors in zip(prepared, media_errors, strict=True) if "images" in errors]
+        retry = [item for item, errors in zip(prepared, media_errors, strict=True) if item[2] and "images" in errors]
         if retry:
             replacements = []
             retry_entries = []
@@ -823,9 +852,6 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                 if options["inventory_mode"] == "presence":
                     checks = checks and text_value(observed.get("presence")) == options["absence"]
             differences = {**changes_between(plan.source, observed), **media} if checks else {}
-            if checks and entry["article"] not in priced:
-                for field in MIRRORED_PRICE_FIELDS:
-                    differences.pop(field, None)
             if checks and observed.get("wholesale_prices"):
                 differences["wholesale_prices"] = []
             galleries = {field: entry[field].get("links", []) for field in GALLERIES if field in entry}
@@ -849,7 +875,8 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                 staged.unlink(missing_ok=True)
             if "price" in entry and key in ledger:
                 ledger[key].pop("price_pending", None)
-            report["verified"] += 1
+            if entry["article"] not in photo_failures:
+                report["verified"] += 1
         if progress:
             progress(report, ledger)
     return report

@@ -17,7 +17,8 @@ from pydantic import BaseModel, Field
 import uvicorn
 
 from banner import VERSION
-from mirror import CatalogError, DEFAULTS, Horoshop, PhotoStore, run_sync, sync_prices
+from mirror import (CatalogError, DEFAULTS, INVENTORY_FIELDS, ISOLATED_FIELDS, Horoshop, PhotoStore, run_sync,
+                    sync_prices)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -278,7 +279,8 @@ def state():
     if report.get("running") and not LOCK.locked():
         report.update(running=False, error="Попередній запуск перервався. Можна повторити перевірку.")
     return {"settings": settings(), "banner_version": VERSION, "report": report, "busy": LOCK.locked(),
-            "price_sync": read_json(PRICE_JOURNAL, {}), "revision": REVISION}
+            "price_sync": read_json(PRICE_JOURNAL, {}), "revision": REVISION,
+            "field_policy": {"isolated": ISOLATED_FIELDS, "inventory": INVENTORY_FIELDS}}
 
 
 @app.put("/api/settings", dependencies=ADMIN)

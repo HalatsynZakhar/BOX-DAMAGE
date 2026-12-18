@@ -5,8 +5,8 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 from banner import VERSION
-from mirror import (DEFAULTS, PACKAGING, CatalogError, Horoshop, PhotoStore, changes_between, copy_coverage,
-                    initial_price, packaging_updates, plan_catalog, run_sync, sync_prices)
+from mirror import (DEFAULTS, PACKAGING, ISOLATED_FIELDS, CatalogError, Horoshop, PhotoStore, changes_between,
+                    copy_coverage, initial_price, packaging_updates, plan_catalog, run_sync, sync_prices)
 
 
 def source(article="A", parent=None):
@@ -216,6 +216,57 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(plan.update["characteristics"], {"material": "ABS", "obsolete": ""})
         self.assertEqual(plan.update["price_old"], parent["price_old"])
         self.assertFalse({"price", "quantity", "presence", "display_in_showcase"} & plan.update.keys())
+
+    def test_mirror_applies_a_fixed_policy_and_clears_values_removed_from_the_original(self):
+        parent = {**source(), "omnibus_price": "2000", "description": {"ua": "Опис"},
+                  "characteristics": {"recommendedPrice": "1999", PACKAGING: "Нова упаковка", "stockBoxDmg": 4}}
+        child = {**parent, "article": "A-BOX-DMG", "price": 1234, "presence": "В наявності",
+                 PACKAGING: "Пошкоджена упаковка", "display_in_showcase": 1, "quantity": 3,
+                 "omnibus_price": "1999", "description": {"ua": "Опис", "ru": "Старий текст"},
+                 "marketplace_description": {"ua": "Опис для видалення"}, "material_notes": "попереднє значення",
+                 "characteristics": {"recommendedPrice": "1750", PACKAGING: "Пошкоджена упаковка", "stockBoxDmg": 1}}
+        diff = changes_between(parent, child)
+        self.assertEqual(tuple(ISOLATED_FIELDS),
+                         ("price", "display_in_showcase", "presence", "article", PACKAGING, "images[0]"))
+        self.assertEqual(diff, {"omnibus_price": "2000", "characteristics": {"recommendedPrice": "1999"},
+                                "description": {"ua": "Опис", "ru": ""},
+                                "marketplace_description": {"ua": ""}, "material_notes": ""})
+        self.assertEqual(changes_between(parent, {**child, **diff}), {})
+
+    def test_keeps_the_first_photo_and_drops_other_photos_when_the_original_has_none(self):
+        parent = {**source(), "images": [], PACKAGING: "Нова упаковка"}
+        child = {**parent, "article": "A-BOX-DMG", "images": ["box-photo", "obsolete"], PACKAGING: "Пошкоджена упаковка"}
+        shop = Mock()
+        shop.snapshot.return_value = [parent, child], {"cache_hit": False}
+        shop.catalog.return_value = [{**child, "images": ["box-photo"]}]
+        photos = Mock()
+        photos.matches.return_value = True
+
+        report = run_sync(shop, photos, {**DEFAULTS, "approved_banner": VERSION}, {}, apply=True)
+
+        shop.update.assert_called_once_with(
+            [{"article": "A-BOX-DMG", "images": {"links": ["box-photo"], "override": True}}]
+        )
+        photos.matches.assert_called_once_with(["box-photo"], ["box-photo"])
+        photos.stage.assert_not_called()
+        self.assertEqual(report["verified"], 1)
+        self.assertEqual(len(report["pending"]), 1)
+
+    def test_photo_failure_does_not_block_other_fields(self):
+        parent = {**source(), "brand": "Новий бренд", PACKAGING: "Нова упаковка"}
+        child = {**parent, "article": "A-BOX-DMG", "brand": "Старий бренд", PACKAGING: "Пошкоджена упаковка"}
+        shop = Mock()
+        shop.snapshot.return_value = [parent, child], {"cache_hit": False}
+        shop.catalog.return_value = [{**child, "brand": "Новий бренд"}]
+        photos = Mock()
+        photos.stage.side_effect = CatalogError("Фото тимчасово недоступне.")
+
+        report = run_sync(shop, photos, {**DEFAULTS, "approved_banner": VERSION}, {}, apply=True)
+
+        shop.update.assert_called_once_with([{"article": "A-BOX-DMG", "brand": "Новий бренд"}])
+        self.assertEqual(report["verified"], 0)
+        self.assertEqual(report["errors"], [{"article": "A-BOX-DMG",
+                                             "reason": "Перше фото. Фото тимчасово недоступне."}])
 
     def test_copies_price_levels_but_clears_quantity_discounts(self):
         parent = {**source(), "price_levels": [{"level_id": 4, "price": 999}, {"level_id": 3, "price": 1250}],
