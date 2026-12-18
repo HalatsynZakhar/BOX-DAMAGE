@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 import uvicorn
 
 from banner import VERSION
-from mirror import CatalogError, DEFAULTS, Horoshop, PhotoStore, run_sync
+from mirror import CatalogError, DEFAULTS, Horoshop, PhotoStore, run_sync, sync_prices
 
 
 ROOT = Path(__file__).resolve().parent
@@ -25,6 +25,8 @@ DATA = ROOT / "data"
 PREFS = DATA / "box_settings.json"
 JOURNAL = DATA / "last_run.json"
 LEDGER = DATA / "photos.json"
+PRICE_JOURNAL = DATA / "price_sync.json"
+PRICE_INTERVAL = timedelta(minutes=10)
 ZONE = ZoneInfo("Europe/Kyiv")
 LOG = logging.getLogger(__name__)
 LOCK = Lock()
@@ -161,6 +163,47 @@ def launch(apply, article="", scheduled=False, force=False):
     Thread(target=work, name="box-dmg-sync", daemon=True).start()
 
 
+class PriceQuota(CatalogError):
+    def __init__(self, delay):
+        super().__init__("Хорошоп тимчасово обмежив запити.")
+        self.delay = delay
+
+
+def launch_prices(options, previous):
+    if not LOCK.acquire(False):
+        return
+
+    def stop_at_limit(delay):
+        raise PriceQuota(delay)
+
+    def work():
+        report = {**previous, "checked_at": datetime.now(timezone.utc).isoformat()}
+        report.pop("error", None)
+        report.pop("retry_at", None)
+        try:
+            shop = Horoshop(config(), on_rate_limit=stop_at_limit)
+            with closing(shop.session):
+                products, exported_at = shop.price_snapshot()
+                if exported_at != report.get("verified_snapshot") or options["exclusions"] != report.get("exclusions"):
+                    result = sync_prices(shop, products, options["exclusions"])
+                    report.update(snapshot=exported_at, result=result, exclusions=options["exclusions"])
+                    if not result["errors"]:
+                        report["verified_snapshot"] = exported_at
+        except PriceQuota as error:
+            retry_at = datetime.now(timezone.utc) + timedelta(seconds=error.delay)
+            report.update(error=str(error), retry_at=retry_at.isoformat())
+        except Exception as error:
+            LOG.exception("Помилка звірки цін BOX-DMG")
+            report["error"] = str(error)
+        finally:
+            try:
+                store(PRICE_JOURNAL, report)
+            finally:
+                LOCK.release()
+
+    Thread(target=work, name="box-dmg-prices", daemon=True).start()
+
+
 def scheduler():
     while not STOP.is_set():
         try:
@@ -171,6 +214,15 @@ def scheduler():
                     and today.hour >= options["daily_hour"] and today.date().isoformat() != last
                     and not LOCK.locked()):
                 launch(True, scheduled=True)
+            elif options["enabled"] and not LOCK.locked():
+                prices = read_json(PRICE_JOURNAL, {})
+                now = datetime.now(timezone.utc)
+                retry = prices.get("retry_at")
+                last_check = prices.get("checked_at")
+                if (not retry or now >= datetime.fromisoformat(retry)) and (
+                        not last_check or now >= datetime.fromisoformat(last_check) + PRICE_INTERVAL
+                ):
+                    launch_prices(options, prices)
         except Exception:
             LOG.exception("Помилка планувальника")
         WAKE.wait(30)
@@ -225,7 +277,8 @@ def state():
     report = read_json(JOURNAL, {})
     if report.get("running") and not LOCK.locked():
         report.update(running=False, error="Попередній запуск перервався. Можна повторити перевірку.")
-    return {"settings": settings(), "banner_version": VERSION, "report": report, "revision": REVISION}
+    return {"settings": settings(), "banner_version": VERSION, "report": report, "busy": LOCK.locked(),
+            "price_sync": read_json(PRICE_JOURNAL, {}), "revision": REVISION}
 
 
 @app.put("/api/settings", dependencies=ADMIN)

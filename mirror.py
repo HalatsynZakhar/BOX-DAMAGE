@@ -28,6 +28,7 @@ EXPORT_HUB_URL = "http://127.0.0.1:8111"
 EXPORT_HUB_MAX_AGE = 600
 STOCK_KEYS = {"stock", "stockparent", "stockboxdmg", "availability", "quantity", "residues", "instockforprom"}
 MIRRORED_PRICE_FIELDS = {"price_old", "price_levels"}
+PRICE_FIELDS = ("parent_article", "price_old", "price_levels", "wholesale_prices")
 LOCALIZED = {"title", "mod_title", "description", "short_description", "marketplace_description",
              "h1_title", "seo_title", "seo_description", "seo_keywords", "countdown_description"}
 GALLERIES = ("gallery_common", "gallery_360")
@@ -84,6 +85,26 @@ def api_value(value):
     return value
 
 
+def price_levels(product):
+    return {int(level["level_id"]): float(level["price"])
+            for level in (product.get("price_levels") or []) if float(level["price"]) > 0}
+
+
+def price_delta(original, child):
+    wanted, current = price_levels(original), price_levels(child)
+    changes = {}
+    if wanted != current:
+        # The import uses zero to clear an individual level.
+        changes["price_levels"] = [{"level_id": level, "price": wanted.get(level, 0)}
+                                   for level in sorted(wanted.keys() | current.keys())]
+    old = original.get("price_old") or 0
+    if Decimal(str(old)) != Decimal(str(child.get("price_old") or 0)):
+        changes["price_old"] = old
+    if child.get("wholesale_prices"):
+        changes["wholesale_prices"] = []
+    return changes
+
+
 def content(product):
     out = {}
     fields = {"countdown_end_time": "", "price_old": 0, "price_levels": [], **product}
@@ -100,8 +121,8 @@ def content(product):
         elif name == "export_to_marketplace" and isinstance(value, list):
             out[name] = ";".join(sorted(filter(None, map(text_value, value))))
         elif name == "price_levels":
-            out[name] = sorted(({"level_id": int(level["level_id"]), "price": float(level["price"])}
-                                for level in (value or [])), key=lambda level: level["level_id"])
+            out[name] = [{"level_id": level, "price": price}
+                         for level, price in sorted(price_levels(product).items())]
         elif name == "price_old" and value in ("", None):
             out[name] = 0
         elif name in ORDER_FIELDS:
@@ -119,6 +140,17 @@ def changes_between(original, child):
     current = content(child)
     changes = {key: value for key, value in expected.items()
                if current.get(key, "") != value}
+    if "short_description" in changes:
+        def line_wrapping(value):
+            if isinstance(value, dict):
+                return {language: line_wrapping(text) for language, text in value.items()}
+            if not isinstance(value, str) or re.search(
+                    r"<\s*(?:pre|textarea|script|style|listing|xmp|plaintext)\b|white-space", value, re.I):
+                return value
+            return re.sub(r"\r\n?|\n", " ", value)
+
+        if line_wrapping(expected["short_description"]) == line_wrapping(current.get("short_description")):
+            del changes["short_description"]
     # Horoshop can reorder selections without changing their membership.
     def unordered(values):
         return Counter(json.dumps(value, sort_keys=True, ensure_ascii=False) for value in values)
@@ -278,6 +310,8 @@ def plan_catalog(products, options, ledger, only=None, promotion_galleries=None)
             update["price"] = price
         if not child or child.get("wholesale_prices"):
             update["wholesale_prices"] = []
+        if child and "price_levels" in update:
+            update.update(price_delta(source, child))
         if not child or pack_value(child) != DAMAGED:
             update[PACKAGING] = DAMAGED
 
@@ -340,7 +374,19 @@ class Horoshop:
 
     def snapshot(self, force=False):
         max_age = 60 if force else self.snapshot_max_age
-        params = {"type": "full", "max_age": max_age, "client": "BOX-DAMAGE"}
+        return self._hub_snapshot("full", max_age, "BOX-DAMAGE")
+
+    def price_snapshot(self):
+        fields = ("article", "article_for_display", *PRICE_FIELDS)
+        rows, meta = self._hub_snapshot("light", 3600, "BOX-DAMAGE:prices", fields)
+        if any(not set(PRICE_FIELDS).issubset(row) for row in rows):
+            raise CatalogError("У знімку ExportHub бракує цінових полів.")
+        return rows, meta["exported_at"]
+
+    def _hub_snapshot(self, export_type, max_age, client, fields=()):
+        params = {"type": export_type, "max_age": max_age, "client": client}
+        if fields:
+            params["fields"] = ",".join(fields)
         while True:
             try:
                 response = self.session.get(f"{self.export_hub}/api/catalog", params=params,
@@ -359,11 +405,11 @@ class Horoshop:
             products = payload.get("products")
             age = meta.get("age_seconds")
             exported_at = meta.get("effective_exported_at")
-            if (payload.get("status") != "OK" or meta.get("export_type_served") != "full"
+            if (payload.get("status") != "OK" or meta.get("export_type_served") not in {export_type, "full"}
                     or meta.get("stale") or not isinstance(age, (float, int)) or age > max_age
                     or not exported_at or not isinstance(products, list) or not products
                     or meta.get("products_count", len(products)) != len(products)):
-                raise CatalogError("ExportHub не підтвердив свіжий повний знімок каталогу.")
+                raise CatalogError(f"ExportHub не підтвердив свіжий знімок каталогу ({export_type}).")
             return products, {"exported_at": exported_at, "cache_hit": bool(meta.get("cache_hit"))}
 
     def _post(self, method, data):
@@ -486,21 +532,97 @@ class PhotoStore:
                 return False
         return True
 
-    def stage(self, plan):
-        data = render_banner(self.download(plan.banner_source))
+    def publish(self, name, data):
         self.directory.mkdir(parents=True, exist_ok=True)
-        # An underscore keeps these temporary images out of the main photo feed.
-        prefix = hashlib.sha256(plan.update["article"].encode()).hexdigest()[:24]
-        name = f"{prefix}_{plan.photo_signature[:24]}.jpg"
         path = self.directory / name
         temp = path.with_suffix(".tmp")
         temp.write_bytes(data)
         temp.replace(path)
         link = f"{self.base}/{quote(name)}"
-        with requests.get(link, timeout=(5, 15), allow_redirects=False) as response:
-            if response.status_code != 200 or response.content != data:
-                raise CatalogError("Публічна копія фото ще недоступна.")
+        try:
+            with requests.get(link, timeout=(5, 15), allow_redirects=False) as response:
+                if response.status_code != 200 or response.content != data:
+                    raise CatalogError("Публічна копія фото ще недоступна.")
+        except (CatalogError, requests.RequestException):
+            path.unlink(missing_ok=True)
+            raise
+        return path, link
+
+    def stage(self, plan):
+        data = render_banner(self.download(plan.banner_source))
+        # An underscore keeps these temporary images out of the main photo feed.
+        prefix = hashlib.sha256(plan.update["article"].encode()).hexdigest()[:24]
+        path, link = self.publish(f"{prefix}_{plan.photo_signature[:24]}.jpg", data)
         return path, {"links": [link, *plan.images[1:]], "override": True}
+
+    def stage_gallery_jpegs(self, plan, links):
+        updated = list(links)
+        staged = []
+        try:
+            for position, source in enumerate(plan.images[1:], start=1):
+                data = self.download(source)
+                if not data.startswith(b"\xff\xd8"):
+                    continue
+                # The importer merges identical files. A unique JPEG comment preserves every pixel.
+                token = hashlib.sha256(
+                    encode_json([plan.update["article"], plan.photo_signature, position])
+                ).hexdigest()[:32]
+                comment = f"ATTOYS gallery {token}".encode("ascii")
+                marker = b"\xff\xfe" + (len(comment) + 2).to_bytes(2, "big") + comment
+                path, updated[position] = self.publish(f"gallery_{token}.jpg", data[:2] + marker + data[2:])
+                staged.append(path)
+        except (CatalogError, OSError, ValueError, requests.RequestException):
+            for path in staged:
+                path.unlink(missing_ok=True)
+            raise
+        return staged, {"links": updated, "override": True}
+
+
+def linked_prices(index, key):
+    original, child = index.get(key), index.get(key + SUFFIX)
+    if original and child and str(child.get("parent_article") or "").upper() == key:
+        return original, child
+    return None
+
+
+def sync_prices(shop, products, exclusions=""):
+    index = index_catalog(products)
+    excluded = {part.strip().upper() for part in exclusions.splitlines() if part.strip()}
+    keys = []
+    for key, original in index.items():
+        if (key.endswith(SUFFIX) or key in excluded
+                or str(original.get("article_for_display") or "").upper() in excluded):
+            continue
+        pair = linked_prices(index, key)
+        if pair and price_delta(*pair):
+            keys.append(key)
+    report = {"candidates": len(keys), "updated": 0, "errors": []}
+    for offset in range(0, len(keys), 100):
+        batch = keys[offset:offset + 100]
+        articles = [index[key + suffix]["article"] for key in batch for suffix in ("", SUFFIX)]
+        live = index_catalog(shop.catalog(articles, fields=PRICE_FIELDS))
+        updates = []
+        changed = []
+        for key in batch:
+            pair = linked_prices(live, key)
+            if not pair:
+                report["errors"].append(index[key + SUFFIX]["article"])
+                continue
+            delta = price_delta(*pair)
+            if delta:
+                updates.append({"article": pair[1]["article"], **delta})
+                changed.append(key)
+        if updates:
+            shop.update(updates)
+            readback = [live[key + suffix]["article"] for key in changed for suffix in ("", SUFFIX)]
+            checked = index_catalog(shop.catalog(readback, fields=PRICE_FIELDS))
+            for key in changed:
+                pair = linked_prices(checked, key)
+                if pair and not price_delta(*pair):
+                    report["updated"] += 1
+                else:
+                    report["errors"].append(index[key + SUFFIX]["article"])
+    return report
 
 
 def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progress=None, promotion_galleries=None,
@@ -594,6 +716,48 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                 progress(report, ledger)
             continue
 
+        priced = {entry["article"]: (plan, entry) for plan, entry, _ in prepared
+                  if MIRRORED_PRICE_FIELDS & entry.keys() or "price" in entry}
+        if priced:
+            pricing_articles = [plan.source["article"] for plan, _ in priced.values()]
+            pricing_articles.extend(article for article, (plan, _) in priced.items() if plan.destination)
+            live_prices = index_catalog(catalog.catalog(pricing_articles, fields=(*PRICE_FIELDS, "price")))
+            rejected = set()
+            for plan, entry in priced.values():
+                key = plan.source["article"].upper()
+                latest = live_prices.get(key)
+                pair = linked_prices(live_prices, key)
+                if not latest or (plan.destination and not pair):
+                    rejected.add(entry["article"])
+                    report["errors"].append({"article": entry["article"],
+                                             "reason": "Точкова перевірка не підтвердила оригінал або зв’язок копії"})
+                    continue
+                for field in MIRRORED_PRICE_FIELDS:
+                    entry.pop(field, None)
+                    plan.source[field] = latest.get(field)
+                if pair:
+                    entry.update(price_delta(*pair))
+                else:
+                    fields = content(latest)
+                    entry.update({field: fields[field] for field in MIRRORED_PRICE_FIELDS})
+                if "price" in entry or plan.destination is None:
+                    if pair and Decimal(str(pair[1].get("price") or 0)) > 0:
+                        entry.pop("price", None)
+                        ledger.get(key, {}).pop("price_pending", None)
+                    else:
+                        price = initial_price(latest, options["percent"])
+                        plan.price_pending = price is None
+                        if plan.price_pending:
+                            entry.pop("price", None)
+                            if plan.destination is None:
+                                entry["display_in_showcase"] = False
+                        else:
+                            entry["price"] = price
+            for _, entry, staged in prepared:
+                if staged and entry["article"] in rejected:
+                    staged.unlink(missing_ok=True)
+            prepared = [item for item in prepared if item[1]["article"] not in rejected]
+
         entries = [entry for _, entry, _ in prepared if len(entry) > 1]
         if entries:
             catalog.update(entries)
@@ -621,6 +785,27 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
 
         with ThreadPoolExecutor(max_workers=4) as executor:
             media_errors = list(executor.map(verify_media, prepared))
+        retry = [item for item, errors in zip(prepared, media_errors, strict=True) if "images" in errors]
+        if retry:
+            replacements = []
+            retry_entries = []
+            try:
+                for plan, entry, _ in retry:
+                    try:
+                        files, gallery = photos.stage_gallery_jpegs(plan, entry["images"]["links"])
+                    except (CatalogError, OSError, ValueError, requests.RequestException):
+                        continue
+                    if files:
+                        replacements.extend(files)
+                        retry_entries.append({"article": entry["article"], "images": gallery})
+                if retry_entries:
+                    catalog.update(retry_entries)
+                    verified.update(index_catalog(catalog.catalog([row["article"] for row in retry_entries])))
+                    with ThreadPoolExecutor(max_workers=4) as executor:
+                        media_errors = list(executor.map(verify_media, prepared))
+            finally:
+                for file in replacements:
+                    file.unlink(missing_ok=True)
         for (plan, entry, staged), media in zip(prepared, media_errors, strict=True):
             observed = verified.get(entry["article"].upper())
             linked = observed and (
@@ -638,6 +823,9 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                 if options["inventory_mode"] == "presence":
                     checks = checks and text_value(observed.get("presence")) == options["absence"]
             differences = {**changes_between(plan.source, observed), **media} if checks else {}
+            if checks and entry["article"] not in priced:
+                for field in MIRRORED_PRICE_FIELDS:
+                    differences.pop(field, None)
             if checks and observed.get("wholesale_prices"):
                 differences["wholesale_prices"] = []
             galleries = {field: entry[field].get("links", []) for field in GALLERIES if field in entry}

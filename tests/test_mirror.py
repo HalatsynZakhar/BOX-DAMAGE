@@ -6,7 +6,7 @@ from PIL import Image
 
 from banner import VERSION
 from mirror import (DEFAULTS, PACKAGING, CatalogError, Horoshop, PhotoStore, changes_between, copy_coverage,
-                    initial_price, packaging_updates, plan_catalog, run_sync)
+                    initial_price, packaging_updates, plan_catalog, run_sync, sync_prices)
 
 
 def source(article="A", parent=None):
@@ -120,6 +120,21 @@ class MirrorTests(unittest.TestCase):
         with self.assertRaises(CatalogError):
             shop.snapshot(force=True)
 
+    def test_price_snapshot_accepts_a_reused_full_export_with_price_fields(self):
+        shop = Horoshop({"horoshop": {"domain": "https://attoys.com.ua", "login": "test", "password": "test"}})
+        row = {**source(), "price_levels": [], "wholesale_prices": []}
+        meta = {"export_type_served": "full", "age_seconds": 60, "products_count": 1,
+                "effective_exported_at": "2026-12-18T01:00:00+02:00"}
+        shop.session = Mock()
+        shop.session.get.return_value = response = Mock(status_code=200)
+        response.json.return_value = {"status": "OK", "meta": meta, "products": [row]}
+        self.assertEqual(shop.price_snapshot(), ([row], meta["effective_exported_at"]))
+        self.assertEqual(shop.session.get.call_args.kwargs["params"]["type"], "light")
+        del row["price_levels"]
+        with self.assertRaises(CatalogError):
+            shop.price_snapshot()
+        shop.session.post.assert_not_called()
+
     def test_existing_copy_missing_from_shared_snapshot_never_gets_initial_price_again(self):
         parent = {**source(), PACKAGING: "Нова упаковка"}
         child = {**parent, "article": "A-BOX-DMG", "price": 1200,
@@ -211,6 +226,67 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(plan.update["price_levels"], [{"level_id": 3, "price": 1250}, {"level_id": 4, "price": 999}])
         self.assertEqual(plan.update["wholesale_prices"], [])
         self.assertNotIn("price", plan.update)
+
+    def test_price_sync_reads_latest_original_and_clears_a_removed_level(self):
+        old = {"level_id": 4, "price": 2900}
+        mono = {"level_id": 4, "price": 3979}
+        b2b = {"level_id": 3, "price": 3979}
+        parent = {**source(), "price_levels": [old], "wholesale_prices": []}
+        child = {**parent, "article": "A-BOX-DMG", "price": 1989,
+                 "price_levels": [b2b, {"level_id": 4, "price": 3089}]}
+        live_parent = {**parent, "price_levels": [mono]}
+        live_child = {**child, "price_levels": [mono]}
+        shop = Mock()
+        shop.catalog.side_effect = [[live_parent, child], [live_parent, live_child]]
+
+        self.assertEqual(sync_prices(shop, [parent, child]), {"candidates": 1, "updated": 1, "errors": []})
+        shop.update.assert_called_once_with(
+            [{"article": "A-BOX-DMG", "price_levels": [{"level_id": 3, "price": 0}, mono]}]
+        )
+        self.assertEqual([call.args[0] for call in shop.catalog.call_args_list], [["A", "A-BOX-DMG"]] * 2)
+
+    def test_daily_job_keeps_a_price_added_after_the_shared_snapshot(self):
+        parent = {**source(), PACKAGING: "Нова упаковка", "price_levels": [{"level_id": 4, "price": 2300}]}
+        child = {**parent, "article": "A-BOX-DMG", PACKAGING: "Пошкоджена упаковка", "price_levels": [], "price": 0}
+        plan = plan_catalog([parent, child], DEFAULTS, {})[0][0]
+        ledger = {"A": {"price_pending": True, "signature": plan.photo_signature, "gallery": child["images"]}}
+        current_child = {**child, "price": 2000}
+        mono = [{"level_id": 4, "price": 3979}]
+        current_parent = {**parent, "price_levels": mono}
+        shop = Mock()
+        shop.snapshot.return_value = [parent, child], {"cache_hit": False}
+        shop.catalog.side_effect = [[current_parent, current_child], [{**current_child, "price_levels": mono}]]
+
+        result = run_sync(shop, Mock(), {**DEFAULTS, "approved_banner": VERSION}, ledger, apply=True)
+
+        shop.update.assert_called_once_with([{"article": "A-BOX-DMG", "price_levels": mono}])
+        self.assertEqual(result["verified"], 1)
+        self.assertNotIn("price_pending", ledger["A"])
+
+    def test_short_description_comparison_handles_horoshop_line_wrapping(self):
+        parent = {**source(), "short_description": {"ua": "<p>Опис\r\nтовару</p>"}}
+        child = {**parent, "short_description": {"ua": "<p>Опис товару</p>"}}
+        self.assertNotIn("short_description", changes_between(parent, child))
+        parent["short_description"] = {"ua": "<pre>Опис\r\nтовару</pre>"}
+        child["short_description"] = {"ua": "<pre>Опис товару</pre>"}
+        self.assertIn("short_description", changes_between(parent, child))
+
+    def test_gallery_retry_gives_repeated_jpegs_distinct_files_without_changing_pixels(self):
+        data = BytesIO()
+        Image.new("RGB", (60, 60), "red").save(data, format="JPEG")
+        parent = {**source(), "images": ["hero", "repeat", "repeat"]}
+        plan = plan_catalog([parent], DEFAULTS, {})[0][0]
+        store = PhotoStore({"photo_directory": ".", "photo_base_url": "https://attoys.com.ua"}, "https://attoys.com.ua")
+        with patch.object(store, "download", return_value=data.getvalue()), patch.object(
+                store, "publish", side_effect=lambda name, content: (name, "https://attoys.com.ua/" + name)) as publish:
+            paths, update = store.stage_gallery_jpegs(plan, ["banner", "repeat", "repeat"])
+
+        self.assertEqual(update["links"], ["banner", *("https://attoys.com.ua/" + path for path in paths)])
+        first, second = [call.args[1] for call in publish.call_args_list]
+        self.assertNotEqual(first, second)
+        with Image.open(BytesIO(first)) as a, Image.open(BytesIO(second)) as b, Image.open(data) as original:
+            self.assertEqual(a.tobytes(), original.tobytes())
+            self.assertEqual(b.tobytes(), original.tobytes())
 
     def test_readback_checks_the_content_and_order_of_all_gallery_images(self):
         colors = {"red": "red", "red-copy": "red", "blue": "blue", "blue-copy": "blue"}
