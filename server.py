@@ -16,8 +16,8 @@ from pydantic import BaseModel, Field
 import uvicorn
 
 from banner import VERSION
-from mirror import (CatalogError, DEFAULTS, INVENTORY_FIELDS, ISOLATED_FIELDS, Horoshop, PhotoStore, run_sync,
-                    sync_prices)
+from mirror import (CatalogError, DEFAULTS, INVENTORY_FIELDS, ISOLATED_FIELDS, Horoshop, PhotoStore,
+                    SnapshotUnavailable, run_sync, sync_prices)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -30,6 +30,7 @@ LEDGER = DATA / "photos.json"
 PRICE_JOURNAL = DATA / "price_sync.json"
 PRICE_INTERVAL = timedelta(minutes=10)
 FULL_INTERVAL = timedelta(hours=1)
+SNAPSHOT_RETRY = timedelta(minutes=5)
 LOG = logging.getLogger(__name__)
 LOCK = Lock()
 STOP = Event()
@@ -151,11 +152,13 @@ def launch(apply, article="", scheduled=False, force=False):
 
             with closing(shop.session):
                 result = run_sync(shop, images, options, ledger, apply=apply,
-                                  only=article, progress=save_progress, hourly=scheduled,
-                                  promotion_galleries=promotion_galleries(runtime), force=force)
+                                  only=article, progress=save_progress,
+                                  promotion_galleries=promotion_galleries(runtime))
             store(RESULTS, {"version": report["started_at"], "article": article,
                             "snapshot": result["snapshot"], "rows": result.pop("rows")})
             report.update(result=result, results_version=report["started_at"])
+        except SnapshotUnavailable as error:
+            report["waiting_snapshot"] = str(error)
         except Exception as error:
             LOG.exception("Не вдалося завершити перевірку BOX-DMG")
             report["error"] = str(error)
@@ -164,7 +167,11 @@ def launch(apply, article="", scheduled=False, force=False):
                 report.update(running=False, finished_at=datetime.now(timezone.utc).isoformat())
                 store(JOURNAL, report)
                 if apply and not article:
-                    store(HOURLY, {"started_at": report["started_at"]})
+                    if "waiting_snapshot" in report:
+                        retry = datetime.now(timezone.utc) + SNAPSHOT_RETRY
+                        store(HOURLY, {"retry_at": retry.isoformat()})
+                    else:
+                        store(HOURLY, {"started_at": report["started_at"]})
             finally:
                 LOCK.release()
 
@@ -188,6 +195,7 @@ def launch_prices(options, previous):
         report = {**previous, "checked_at": datetime.now(timezone.utc).isoformat()}
         report.pop("error", None)
         report.pop("retry_at", None)
+        report.pop("waiting_snapshot", None)
         try:
             shop = Horoshop(config(), on_rate_limit=stop_at_limit)
             with closing(shop.session):
@@ -200,6 +208,8 @@ def launch_prices(options, previous):
         except PriceQuota as error:
             retry_at = datetime.now(timezone.utc) + timedelta(seconds=error.delay)
             report.update(error=str(error), retry_at=retry_at.isoformat())
+        except SnapshotUnavailable as error:
+            report["waiting_snapshot"] = str(error)
         except Exception as error:
             LOG.exception("Помилка звірки цін BOX-DMG")
             report["error"] = str(error)
@@ -212,8 +222,11 @@ def launch_prices(options, previous):
     Thread(target=work, name="box-dmg-prices", daemon=True).start()
 
 
-def next_full_check(now, last_started):
-    return datetime.fromisoformat(last_started) + FULL_INTERVAL if last_started else now
+def next_full_check(now, schedule):
+    if schedule.get("retry_at"):
+        return datetime.fromisoformat(schedule["retry_at"])
+    last = schedule.get("started_at")
+    return datetime.fromisoformat(last) + FULL_INTERVAL if last else now
 
 
 def scheduler():
@@ -221,9 +234,9 @@ def scheduler():
         try:
             options = settings()
             now = datetime.now(timezone.utc)
-            last = read_json(HOURLY, {}).get("started_at")
+            schedule = read_json(HOURLY, {})
             if (options["enabled"] and options["approved_banner"] == VERSION
-                    and now >= next_full_check(now, last)
+                    and now >= next_full_check(now, schedule)
                     and not LOCK.locked()):
                 launch(True, scheduled=True)
             elif options["enabled"] and not LOCK.locked():
@@ -289,7 +302,10 @@ def state():
     if report.get("running") and not LOCK.locked():
         report.update(running=False, error="Попередній запуск перервався. Можна повторити перевірку.")
     options = settings()
-    planned = next_full_check(datetime.now(timezone.utc), read_json(HOURLY, {}).get("started_at"))
+    schedule = read_json(HOURLY, {})
+    if report.get("running") and report.get("apply") and not report.get("article"):
+        schedule = {"started_at": report["started_at"]}
+    planned = next_full_check(datetime.now(timezone.utc), schedule)
     return {"settings": options, "banner_version": VERSION, "report": report, "busy": LOCK.locked(),
             "next_full_at": planned.isoformat() if options["enabled"] and options["approved_banner"] == VERSION else None,
             "price_sync": read_json(PRICE_JOURNAL, {}), "revision": REVISION,

@@ -85,7 +85,6 @@
   <label>Артикул для ручного запуску<input id="article" placeholder="Порожньо — весь каталог"></label>
   <div class="actions">
     <button id="preview">Переглянути зміни</button>
-    <button id="apply">Застосувати зміни</button>
     <button id="force" class="primary">Примусова синхронізація</button>
   </div>
   <p id="note" class="notice" role="status"></p>
@@ -163,9 +162,8 @@
     <h3>Ручна перевірка і розклад</h3>
     <ol>
       <li>Введіть внутрішній артикул або артикул вітрини для точкової перевірки. Порожнє поле означає весь каталог.</li>
-      <li>«Переглянути зміни» читає каталог і показує заплановані дії. «Застосувати зміни» записує їх у Хорошоп і перевіряє результат повторним читанням.</li>
-      <li>«Примусова синхронізація» негайно запускає звірку зі знімком ExportHub віком до хвилини. Поле артикула визначає, чи звіряти одну групу або весь каталог.</li>
-      <li>Звичайна звірка бере повний знімок із ExportHub. Запити до API Хорошопу використовуються для запису й точкової перевірки артикулів.</li>
+      <li>«Переглянути зміни» читає каталог і показує заплановані дії. «Примусова синхронізація» запускає звірку з записом для вибраного артикула або всього каталогу.</li>
+      <li>Ручні та автоматичні запуски читають лише готовий знімок ExportHub віком до години. Служба очікує на оновлення ExportHub, якщо придатного знімка бракує. Запити до API Хорошопу використовуються для запису й точкової перевірки артикулів.</li>
       <li>Автоматична повна звірка запускається щогодини й використовує спільний повний знімок ExportHub віком до години. У звіті можна шукати артикул або назву і фільтрувати результат, фото, поле чи наявність.</li>
       <li>Під час обмеження запитів Хорошопом панель показує час наступної спроби. Сервіс продовжує поточний запуск автоматично.</li>
     </ol>
@@ -344,7 +342,6 @@
     const approved = current.settings.approved_banner === current.banner_version;
     approve.disabled = approved || current.busy;
     document.querySelector('#approval').textContent = approved ? 'Поточний вигляд погоджено.' : 'Очікує погодження.';
-    document.querySelector('#apply').disabled = !approved || current.busy;
     document.querySelector('#force').disabled = !approved || current.busy;
     document.querySelector('#preview').disabled = current.busy;
     document.querySelector('#next-full').textContent = current.next_full_at
@@ -355,7 +352,7 @@
     if (prices.checked_at) {
       const checkedAt = new Date(prices.checked_at).toLocaleString('uk-UA', {timeZone: 'Europe/Kyiv'});
       const priceErrors = prices.result?.errors ?? [];
-      priceStatus.textContent = 'Звірка цін · ' + checkedAt + ' · ' + (prices.error ??
+      priceStatus.textContent = 'Звірка цін · ' + checkedAt + ' · ' + (prices.waiting_snapshot ?? prices.error ??
         ('оновлено ' + (prices.result?.updated ?? 0) + ' · помилок ' + priceErrors.length +
         (priceErrors.length ? ' · ' + priceErrors.slice(0, 10).join(', ') : '')));
     }
@@ -363,7 +360,7 @@
     const last = current.report;
     const result = last.result;
     const info = document.createElement('p');
-    info.textContent = last.error || (!result ? (last.running ? 'Перевірка триває…' : 'Запусків ще не було.') :
+    info.textContent = last.waiting_snapshot || last.error || (!result ? (last.running ? 'Перевірка триває…' : 'Запусків ще не було.') :
       (last.running ? 'Триває · ' : '') +
       'Товарів у каталозі ' + result.catalog_size + ' · створення ' + result.create + ' · оновлення ' + result.update +
       ' · пропущено ' + result.skipped + ' · підтверджено ' + result.verified + ' · помилок ' + result.errors.length);
@@ -420,7 +417,7 @@
     action(async () => { await request('/api/settings', 'PUT', values); edited = false; }, 'Збережено.');
   });
   approve.addEventListener('click', () => action(() => request('/api/banner/approve', 'POST', {version:current.banner_version}), 'Плашку погоджено.'));
-  for (const id of ['preview','apply','force']) document.querySelector('#'+id).addEventListener('click', () => {
+  for (const id of ['preview','force']) document.querySelector('#'+id).addEventListener('click', () => {
     const article = document.querySelector('#article').value.trim();
     const apply = id !== 'preview';
     if (apply && !window.confirm(article ? 'Застосувати зміни для цього артикула?' : 'Застосувати зміни для всього каталогу?')) return;

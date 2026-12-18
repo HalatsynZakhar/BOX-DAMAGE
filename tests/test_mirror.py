@@ -5,8 +5,8 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 from banner import VERSION
-from mirror import (DEFAULTS, PACKAGING, ISOLATED_FIELDS, CatalogError, Horoshop, PhotoStore, changes_between,
-                    copy_coverage, initial_price, packaging_updates, plan_catalog, run_sync, sync_prices)
+from mirror import (DEFAULTS, PACKAGING, ISOLATED_FIELDS, CatalogError, Horoshop, PhotoStore, SnapshotUnavailable,
+                    changes_between, copy_coverage, initial_price, packaging_updates, plan_catalog, run_sync, sync_prices)
 
 
 def source(article="A", parent=None):
@@ -106,33 +106,38 @@ class MirrorTests(unittest.TestCase):
         shop = Horoshop({"horoshop": {"domain": "https://attoys.com.ua", "login": "test", "password": "test"}})
         response = Mock(status_code=200)
         meta = {"export_type_served": "full", "cache_hit": True, "stale": False,
-                "age_seconds": 57, "effective_exported_at": "2026-12-18T01:00:00+02:00"}
+                "age_seconds": 2400, "effective_exported_at": "2026-12-18T01:00:00+02:00"}
         response.json.return_value = {"status": "OK", "meta": meta, "products": [source()]}
         shop.session = Mock()
-        shop.session.get.return_value = response
-        rows, data = shop.snapshot(force=True)
+        head = Mock()
+        summary = {"available": True, "age_seconds": 2400}
+        head.json.return_value = {"snapshots": {"full": summary}}
+        shop.session.get.side_effect = [head, response, head]
+        rows, data = shop.snapshot()
         self.assertEqual(rows, [source()])
         self.assertTrue(data["cache_hit"])
-        self.assertEqual(shop.session.get.call_args.kwargs["params"],
-                         {"type": "full", "max_age": 60, "client": "BOX-DAMAGE"})
+        self.assertTrue(shop.session.get.call_args.args[0].endswith("/api/catalog/cached"))
+        self.assertEqual(shop.session.get.call_args.kwargs["params"], {"type": "full", "client": "BOX-DAMAGE"})
         shop.session.post.assert_not_called()
-        meta["age_seconds"] = 300
-        with self.assertRaises(CatalogError):
-            shop.snapshot(force=True)
-        meta["age_seconds"] = 2400
-        shop.snapshot(hourly=True)
-        self.assertEqual(shop.session.get.call_args.kwargs["params"],
-                         {"type": "full", "max_age": 3600, "client": "BOX-DAMAGE"})
+        summary["age_seconds"] = 3601
+        with self.assertRaises(SnapshotUnavailable):
+            shop.snapshot()
+        self.assertEqual(shop.session.get.call_count, 3)
+        self.assertTrue(shop.session.get.call_args.args[0].endswith("/api/status"))
 
     def test_price_snapshot_accepts_a_reused_full_export_with_price_fields(self):
         shop = Horoshop({"horoshop": {"domain": "https://attoys.com.ua", "login": "test", "password": "test"}})
         row = {**source(), "price_levels": [], "wholesale_prices": []}
-        meta = {"export_type_served": "full", "age_seconds": 60, "products_count": 1,
+        meta = {"export_type_served": "full", "cache_hit": True, "age_seconds": 60, "products_count": 1,
                 "effective_exported_at": "2026-12-18T01:00:00+02:00"}
         shop.session = Mock()
-        shop.session.get.return_value = response = Mock(status_code=200)
+        response = Mock(status_code=200)
+        head = Mock()
+        head.json.return_value = {"snapshots": {"light": {"available": True, "age_seconds": 60}}}
+        shop.session.get.side_effect = [head, response, head, response]
         response.json.return_value = {"status": "OK", "meta": meta, "products": [row]}
         self.assertEqual(shop.price_snapshot(), ([row], meta["effective_exported_at"]))
+        self.assertTrue(shop.session.get.call_args.args[0].endswith("/api/catalog/cached"))
         self.assertEqual(shop.session.get.call_args.kwargs["params"]["type"], "light")
         del row["price_levels"]
         with self.assertRaises(CatalogError):

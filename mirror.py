@@ -25,7 +25,7 @@ LEGACY_INTACT = "Ціла упаковка"
 DAMAGED = "Пошкоджена упаковка"
 IMPORT_BATCH_BYTES = 110_000
 EXPORT_HUB_URL = "http://127.0.0.1:8111"
-EXPORT_HUB_MAX_AGE = 600
+EXPORT_HUB_MAX_AGE = 3600
 ISOLATED_FIELDS = {
     "price": ("Роздрібна ціна на вітрині", "Встановлюється з РРЦ під час створення або після появи відсутньої РРЦ."),
     "display_in_showcase": ("Відображення на вітрині", "Копія має власний статус відображення."),
@@ -55,6 +55,10 @@ DEFAULTS = {
 
 
 class CatalogError(RuntimeError):
+    pass
+
+
+class SnapshotUnavailable(CatalogError):
     pass
 
 
@@ -385,7 +389,6 @@ class Horoshop:
         self.session = requests.Session()
         hub = tracker_config.get("export_hub") or {}
         self.export_hub = str(hub.get("url") or EXPORT_HUB_URL).rstrip("/")
-        self.snapshot_max_age = max(60, int(hub.get("max_age_seconds", EXPORT_HUB_MAX_AGE)))
         self.token = None
         self.last_request = 0.0
         self.on_rate_limit = on_rate_limit
@@ -397,45 +400,47 @@ class Horoshop:
         if self.on_rate_limit:
             self.on_rate_limit(0)
 
-    def snapshot(self, force=False, hourly=False):
-        max_age = 60 if force else (3600 if hourly else self.snapshot_max_age)
-        return self._hub_snapshot("full", max_age, "BOX-DAMAGE")
+    def snapshot(self):
+        return self._hub_snapshot("full", "BOX-DAMAGE")
 
     def price_snapshot(self):
         fields = ("article", "article_for_display", *PRICE_FIELDS)
-        rows, meta = self._hub_snapshot("light", 3600, "BOX-DAMAGE:prices", fields)
+        rows, meta = self._hub_snapshot("light", "BOX-DAMAGE:prices", fields)
         if any(not set(PRICE_FIELDS).issubset(row) for row in rows):
             raise CatalogError("У знімку ExportHub бракує цінових полів.")
         return rows, meta["exported_at"]
 
-    def _hub_snapshot(self, export_type, max_age, client, fields=()):
-        params = {"type": export_type, "max_age": max_age, "client": client}
+    def _hub_snapshot(self, export_type, client, fields=()):
+        params = {"type": export_type, "client": client}
         if fields:
             params["fields"] = ",".join(fields)
-        while True:
-            try:
-                response = self.session.get(f"{self.export_hub}/api/catalog", params=params,
-                                            timeout=(5, 240), allow_redirects=False)
-                payload = response.json()
-            except (requests.RequestException, ValueError) as error:
-                raise CatalogError(f"ExportHub недоступний: {error}") from error
-            if response.status_code != 200:
-                detail = payload.get("detail", "")
-                wait = retry_seconds(detail)
-                if wait:
-                    self.await_quota(wait + 2)
-                    continue
-                raise CatalogError(f"ExportHub HTTP {response.status_code}: {detail}")
-            meta = payload.get("meta") or {}
-            products = payload.get("products")
-            age = meta.get("age_seconds")
-            exported_at = meta.get("effective_exported_at")
-            if (payload.get("status") != "OK" or meta.get("export_type_served") not in {export_type, "full"}
-                    or meta.get("stale") or not isinstance(age, (float, int)) or age > max_age
-                    or not exported_at or not isinstance(products, list) or not products
-                    or meta.get("products_count", len(products)) != len(products)):
-                raise CatalogError(f"ExportHub не підтвердив свіжий знімок каталогу ({export_type}).")
-            return products, {"exported_at": exported_at, "cache_hit": bool(meta.get("cache_hit"))}
+        unavailable = f"Очікуємо готовий знімок ExportHub ({export_type}) віком до години."
+        try:
+            status = self.session.get(f"{self.export_hub}/api/status", timeout=10, allow_redirects=False)
+            status.raise_for_status()
+            current = status.json().get("snapshots", {}).get(export_type, {})
+            age = current.get("age_seconds")
+            if not current.get("available") or not isinstance(age, (float, int)) or age > EXPORT_HUB_MAX_AGE:
+                raise SnapshotUnavailable(unavailable)
+            response = self.session.get(f"{self.export_hub}/api/catalog/cached", params=params,
+                                        timeout=(5, 240), allow_redirects=False)
+            if response.status_code == 503:
+                raise SnapshotUnavailable(unavailable)
+            response.raise_for_status()
+            payload = response.json()
+        except (requests.RequestException, ValueError) as error:
+            raise SnapshotUnavailable(f"ExportHub тимчасово недоступний ({export_type}).") from error
+        meta = payload.get("meta") or {}
+        products = payload.get("products")
+        age = meta.get("age_seconds")
+        exported_at = meta.get("effective_exported_at")
+        if (payload.get("status") != "OK" or meta.get("export_type_served") not in {export_type, "full"}
+                or not meta.get("cache_hit") or meta.get("stale")
+                or not isinstance(age, (float, int)) or age > EXPORT_HUB_MAX_AGE
+                or not exported_at or not isinstance(products, list) or not products
+                or meta.get("products_count", len(products)) != len(products)):
+            raise SnapshotUnavailable(unavailable)
+        return products, {"exported_at": exported_at, "cache_hit": True}
 
     def _post(self, method, data):
         payload = encode_json(data)
@@ -731,11 +736,10 @@ def result_rows(products, only, plans, exclusions, ledger, report, confirmed):
     return rows
 
 
-def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progress=None, promotion_galleries=None,
-             force=False, hourly=False):
+def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progress=None, promotion_galleries=None):
     if apply and options["approved_banner"] != VERSION:
         raise CatalogError("Спочатку погодьте поточний вигляд плашки.")
-    products, snapshot = catalog.snapshot(force=force, hourly=hourly)
+    products, snapshot = catalog.snapshot()
     by_article = index_catalog(products)
     if apply and snapshot["cache_hit"]:
         # A copy created after the shared snapshot must retain its independent fields.
