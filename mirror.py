@@ -37,15 +37,18 @@ ISOLATED_FIELDS = {
 INVENTORY_FIELDS = ("stock", "stock_parent", "stockBoxDmg", "availability", "quantity", "residues", "in_stock_for_prom")
 MIRRORED_PRICE_FIELDS = {"price_old", "price_levels"}
 PRICE_FIELDS = ("parent_article", "price_old", "price_levels", "wholesale_prices")
+GIFT_FIELDS = ("gifts", "bind_gifts", "bind_gifts_categories")
+SET_FIELDS = ("sets", "product_set", "product_sets", "bind_sets", "set_products")
 LOCALIZED = {"title", "mod_title", "description", "short_description", "marketplace_description",
              "h1_title", "seo_title", "seo_description", "seo_keywords", "countdown_description"}
 GALLERIES = ("gallery_common", "gallery_360")
 ORDER_FIELDS = ("minimal_order", "multiplicity")
 EXPORT_METADATA = {
     "creation_time", "discount", "link", "slug",
-    "bind_accessories", "bind_accessories_categories", "bind_gifts", "bind_gifts_categories",
+    "bind_accessories", "bind_accessories_categories",
     "general_article_number", "is_box_damaged", "variant_group", "has_variants", "stock_mismatch",
 }
+# The importer writes related promotions to the group, even when addressed to its BOX-DMG variant.
 HANDLED_FIELDS = {"parent_article", "images", *GALLERIES, "characteristics", "wholesale_prices"}
 DEFAULTS = {
     "percent": 50, "display": False, "absence": "Немає в наявності",
@@ -67,6 +70,8 @@ def clean_key(value):
 
 
 INVENTORY_KEYS = frozenset(map(clean_key, INVENTORY_FIELDS))
+SET_KEYS = frozenset(map(clean_key, SET_FIELDS))
+NON_MIRRORED_KEYS = INVENTORY_KEYS | SET_KEYS | frozenset(map(clean_key, GIFT_FIELDS))
 
 
 def text_value(value, language="ua"):
@@ -119,7 +124,7 @@ def content(product):
     fields = {"countdown_end_time": "", "price_old": 0, "price_levels": [], **product}
     for name, value in fields.items():
         if (name in ISOLATED_FIELDS or name in EXPORT_METADATA or name in HANDLED_FIELDS
-                or clean_key(name) in INVENTORY_KEYS):
+                or clean_key(name) in NON_MIRRORED_KEYS):
             continue
         if value is None:
             value = ""
@@ -182,7 +187,7 @@ def changes_between(original, child):
     def unordered(values):
         return Counter(json.dumps(value, sort_keys=True, ensure_ascii=False) for value in values)
 
-    for field in ("icons", "alt_parent", "accessories", "gifts"):
+    for field in ("icons", "alt_parent", "accessories"):
         if field in changes and isinstance(changes[field], list) and isinstance(current.get(field), list):
             if unordered(changes[field]) == unordered(current[field]):
                 del changes[field]
@@ -695,6 +700,7 @@ def result_rows(products, only, plans, exclusions, ledger, report, confirmed):
         if is_damaged(original) or not matches_article(original, only):
             continue
         article = original["article"] + SUFFIX
+        child = index.get(article.upper(), {})
         plan = by_source.get(key)
         record = ledger.get(key, {})
         failures = reasons.get(article.upper(), []) + reasons.get(key, [])
@@ -714,12 +720,18 @@ def result_rows(products, only, plans, exclusions, ledger, report, confirmed):
             photo = "check"
         if any(set(item.get("fields", [])) & {"images", *GALLERIES} for item in failures):
             photo = "error"
-        pending = plan.pending if plan else []
+        pending = list(plan.pending) if plan else []
+        if any(child.get(field) for field in GIFT_FIELDS):
+            fields.add("gifts")
+            pending.append("Подарунок спільний для групи. Очищення в копії також видаляє його з оригіналу.")
+        if any(value for name, value in child.items() if clean_key(name) in SET_KEYS):
+            fields.add("product_sets")
+            pending.append("Зв’язок із комплектом потрібно звірити в Хорошопі.")
         if key in skipped:
             status, detail = "skipped", [skipped[key]]
             photo = "check"
         elif failures:
-            status, detail = "error", [item["reason"] for item in failures]
+            status, detail = "error", [item["reason"] for item in failures] + pending
         elif key + SUFFIX not in index and article.upper() not in confirmed:
             status, detail = "missing", pending
         elif pending:
@@ -736,7 +748,8 @@ def result_rows(products, only, plans, exclusions, ledger, report, confirmed):
     return rows
 
 
-def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progress=None, promotion_galleries=None):
+def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progress=None, promotion_galleries=None,
+             sets_check=None):
     if apply and options["approved_banner"] != VERSION:
         raise CatalogError("Спочатку погодьте поточний вигляд плашки.")
     products, snapshot = catalog.snapshot()
@@ -753,13 +766,32 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
         by_article = index_catalog(products)
     packaging = packaging_updates(products, only)
     coverage = copy_coverage(products, only)
+
+    def included_copy(article):
+        key = article.upper()
+        return not only or key == only or any(matches_article(by_article[item], only)
+                                               for item in (key, key.removesuffix(SUFFIX)) if item in by_article)
+
     report = {
         "catalog_size": len(products), "create": 0, "update": 0,
         "skipped": 0, "verified": 0, "errors": [], "apply": apply,
         "packaging": {"planned": len(packaging), "verified": 0, "failed": 0},
         "snapshot": snapshot,
         "coverage": sorted(coverage.values(), key=lambda row: row["availability"]),
+        "promotions": {
+            "gift_copies": sum(1 for row in products if row["article"].upper().endswith(SUFFIX)
+                               and included_copy(row["article"])
+                               and any(row.get(field) for field in GIFT_FIELDS)),
+            "sets": sets_check,
+        },
     }
+    if sets_check:
+        report["errors"].extend(
+            {"article": article, "fields": ["product_sets"],
+             "reason": "Копія є у складі комплекту " + ", ".join(set_articles)}
+            for article, set_articles in sets_check["copies"].items()
+            if included_copy(article)
+        )
     unconfirmed = set()
     if apply:
         if progress:

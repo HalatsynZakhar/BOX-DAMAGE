@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 import uvicorn
 
 from banner import VERSION
-from mirror import (CatalogError, DEFAULTS, INVENTORY_FIELDS, ISOLATED_FIELDS, Horoshop, PhotoStore,
+from mirror import (CatalogError, DEFAULTS, INVENTORY_FIELDS, ISOLATED_FIELDS, SUFFIX, Horoshop, PhotoStore,
                     SnapshotUnavailable, run_sync, sync_prices)
 
 
@@ -57,6 +57,28 @@ def config():
 
 def settings():
     return {**DEFAULTS, **read_json(PREFS, {})}
+
+
+def check_sets(runtime):
+    location = runtime.get("sets_registry") or ROOT.parent / "HoroshopSets" / "data" / "sets_state.json"
+    path = ROOT / location
+    try:
+        registry = read_json(path)["sets"]
+        if not isinstance(registry, dict):
+            raise ValueError("Некоректний реєстр комплектів.")
+        copies = {}
+        for set_article, bundle in registry.items():
+            members = {article.strip().upper() for article in (bundle.get("products") or [])
+                       if isinstance(article, str)}
+            for article in members:
+                if article.endswith(SUFFIX):
+                    copies.setdefault(article, []).append(set_article)
+        return {"registered": len(registry), "copies": copies}
+    except FileNotFoundError:
+        return None
+    except (KeyError, AttributeError, OSError, TypeError, ValueError):
+        LOG.warning("Не вдалося перевірити реєстр комплектів.", exc_info=True)
+        return None
 
 
 def promotion_galleries(runtime):
@@ -158,7 +180,7 @@ def launch(apply, article="", scheduled=False, force=False):
             with closing(shop.session):
                 result = run_sync(shop, images, options, ledger, apply=apply,
                                   only=article, progress=save_progress,
-                                  promotion_galleries=promotion_galleries(runtime))
+                                  promotion_galleries=promotion_galleries(runtime), sets_check=check_sets(runtime))
             store(RESULTS, {"version": report["started_at"], "article": article, "preview": not apply,
                             "snapshot": result["snapshot"], "rows": result.pop("rows")})
             report.update(result=result, results_version=report["started_at"])

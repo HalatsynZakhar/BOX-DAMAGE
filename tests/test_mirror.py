@@ -1,5 +1,7 @@
 import unittest
 from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from PIL import Image
@@ -7,6 +9,7 @@ from PIL import Image
 from banner import VERSION
 from mirror import (DEFAULTS, PACKAGING, ISOLATED_FIELDS, CatalogError, Horoshop, PhotoStore, SnapshotUnavailable,
                     changes_between, copy_coverage, initial_price, packaging_updates, plan_catalog, run_sync, sync_prices)
+from server import check_sets
 
 
 def source(article="A", parent=None):
@@ -241,6 +244,48 @@ class MirrorTests(unittest.TestCase):
                                 "description": {"ua": "Опис", "ru": ""},
                                 "marketplace_description": {"ua": ""}, "material_notes": ""})
         self.assertEqual(changes_between(parent, {**child, **diff}), {})
+
+    def test_never_imports_group_gifts_or_set_links_on_create_or_update(self):
+        parent = {**source(), "gifts": [{"article": "regular-gift"}], "bind_gifts": "regular-gift",
+                  "productSets": ["SET-1"], "accessories": [{"article": "accessory"}]}
+        child = {**parent, "article": "A-BOX-DMG", "gifts": [{"article": "other-gift"}],
+                 "bind_gifts": "other-gift", "product_sets": ["SET-2"], "accessories": []}
+
+        create = plan_catalog([parent], DEFAULTS, {})[0][0].update
+        changes = changes_between(parent, child)
+
+        for update in (create, changes):
+            self.assertFalse({"gifts", "bind_gifts", "productSets", "product_sets"} & update.keys())
+            self.assertEqual(update["accessories"], parent["accessories"])
+
+    def test_result_reports_shared_gifts_and_explicit_memberships_without_catalog_writes(self):
+        parent = {**source(), PACKAGING: "Нова упаковка", "gifts": [{"article": "regular-gift"}]}
+        child = {**parent, "article": "A-BOX-DMG", PACKAGING: "Пошкоджена упаковка"}
+        plan = plan_catalog([parent, child], DEFAULTS, {})[0][0]
+        ledger = {"A": {"signature": plan.photo_signature, "gallery": child["images"]}}
+        shop = Mock()
+        shop.snapshot.return_value = [parent, child], {"cache_hit": True}
+        audit = {"registered": 2, "copies": {"A-BOX-DMG": ["SET-1"]}}
+
+        report = run_sync(shop, Mock(), DEFAULTS, ledger, sets_check=audit)
+        row = report["rows"][0]
+        self.assertEqual(report["promotions"]["gift_copies"], 1)
+        self.assertEqual(row["status"], "error")
+        self.assertEqual(row["fields"], ["gifts", "product_sets"])
+        self.assertIn("SET-1", row["detail"])
+        shop.update.assert_not_called()
+        shop.snapshot.return_value = [parent, child], {"cache_hit": True}
+        shared = run_sync(shop, Mock(), DEFAULTS, ledger)["rows"][0]
+        self.assertEqual(shared["status"], "pending")
+        self.assertIn("оригіналу", shared["detail"])
+
+    def test_set_registry_detects_only_explicit_copy_members(self):
+        with TemporaryDirectory() as directory:
+            registry = Path(directory) / "sets_state.json"
+            registry.write_text('{"sets":{"one":{"products":["A","b-box-dmg","B-BOX-DMG"]},'
+                                '"two":{"products":["C"]}}}', encoding="utf-8")
+            self.assertEqual(check_sets({"sets_registry": str(registry)}),
+                             {"registered": 2, "copies": {"B-BOX-DMG": ["one"]}})
 
     def test_keeps_the_first_photo_and_drops_other_photos_when_the_original_has_none(self):
         parent = {**source(), "images": [], PACKAGING: "Нова упаковка"}
