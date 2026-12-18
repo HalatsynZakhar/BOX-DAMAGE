@@ -2,7 +2,7 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_FLOOR
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
 from functools import lru_cache
 import hashlib
 from io import BytesIO
@@ -27,7 +27,7 @@ IMPORT_BATCH_BYTES = 110_000
 EXPORT_HUB_URL = "http://127.0.0.1:8111"
 EXPORT_HUB_MAX_AGE = 3600
 ISOLATED_FIELDS = {
-    "price": ("Роздрібна ціна на вітрині", "Встановлюється з РРЦ під час створення або після появи відсутньої РРЦ."),
+    "price": ("Роздрібна ціна на вітрині", "Власна базова ціна копії плюс поправка від РРЦ подарунка."),
     "display_in_showcase": ("Відображення на вітрині", "Копія має власний статус відображення."),
     "presence": ("Статус наявності", "Копія має власний статус наявності."),
     "article": ("Внутрішній артикул", f"Артикул оригіналу із суфіксом {SUFFIX}."),
@@ -38,6 +38,7 @@ INVENTORY_FIELDS = ("stock", "stock_parent", "stockBoxDmg", "availability", "qua
 MIRRORED_PRICE_FIELDS = {"price_old", "price_levels"}
 PRICE_FIELDS = ("parent_article", "price_old", "price_levels", "wholesale_prices")
 GIFT_FIELDS = ("gifts", "bind_gifts", "bind_gifts_categories")
+GIFT_BASE = "gift_base_price"
 SET_FIELDS = ("sets", "product_set", "product_sets", "bind_sets", "set_products")
 LOCALIZED = {"title", "mod_title", "description", "short_description", "marketplace_description",
              "h1_title", "seo_title", "seo_description", "seo_keywords", "countdown_description"}
@@ -51,7 +52,7 @@ EXPORT_METADATA = {
 # The importer writes related promotions to the group, even when addressed to its BOX-DMG variant.
 HANDLED_FIELDS = {"parent_article", "images", *GALLERIES, "characteristics", "wholesale_prices"}
 DEFAULTS = {
-    "percent": 50, "display": False, "absence": "Немає в наявності",
+    "percent": 50, "gift_percent": 50, "display": False, "absence": "Немає в наявності",
     "inventory_mode": "presence", "enabled": False,
     "approved_banner": "", "exclusions": "",
 }
@@ -648,6 +649,148 @@ def linked_prices(index, key):
     return None
 
 
+def gift_articles(product):
+    gifts = product.get("gifts") or product.get("bind_gifts") or []
+    if isinstance(gifts, str):
+        gifts = gifts.split(";")
+    if not isinstance(gifts, (tuple, list)):
+        return ()
+    articles = (gift.get("article") if isinstance(gift, dict) else gift for gift in gifts)
+    return tuple(dict.fromkeys(article.strip() for article in articles if isinstance(article, str) and article.strip()))
+
+
+def has_gift(product):
+    return any(product.get(field) for field in GIFT_FIELDS)
+
+
+def positive_price(value):
+    try:
+        price = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return price if price.is_finite() and price > 0 else None
+
+
+@dataclass(frozen=True)
+class GiftPrice:
+    base: Decimal | None = None
+    surcharge: Decimal = Decimal(0)
+    detail: str = ""
+
+    @property
+    def target(self):
+        return self.base + self.surcharge if self.base is not None else None
+
+
+def gift_quote(child, catalog, percent, saved_base):
+    base = positive_price(saved_base if saved_base is not None else child.get("price"))
+    if not has_gift(child) or not percent:
+        return GiftPrice(base if saved_base is not None else None)
+    if base is None:
+        return GiftPrice(detail="Бракує базової роздрібної ціни копії.")
+    articles = gift_articles(child)
+    if not articles or child.get("bind_gifts_categories"):
+        return GiftPrice(detail="Подарунок із розділу. Для розрахунку потрібні конкретні артикули подарунків.")
+    prices = {article: positive_price(catalog.get(article.upper(), {}).get("price_old")) for article in articles}
+    missing = [article for article, price in prices.items() if price is None]
+    if missing:
+        return GiftPrice(detail="У каталозі бракує РРЦ подарунків: " + ", ".join(missing))
+    highest = max(prices.values())
+    surcharge = (highest * Decimal(str(percent)) / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return GiftPrice(base, surcharge)
+
+
+def reconcile_gift_prices(shop, index, options, ledger, *, apply, only, skipped, save):
+    percent = options["gift_percent"]
+    results = {}
+    candidates = []
+    for key, original in index.items():
+        if is_damaged(original) or key in skipped or not matches_article(original, only):
+            continue
+        pair = linked_prices(index, key)
+        if not pair:
+            continue
+        child = pair[1]
+        saved = ledger.get(key, {}).get(GIFT_BASE)
+        if not (has_gift(child) or saved is not None or only):
+            continue
+        quote = gift_quote(child, index, percent, saved)
+        current = positive_price(child.get("price"))
+        needs_write = quote.target is not None and (quote.target != current or (saved is not None and not quote.surcharge))
+        if apply and (only or quote.detail or needs_write):
+            candidates.append((key, child))
+            continue
+        if quote.detail:
+            results[key] = {"status": "pending", "detail": quote.detail}
+        elif quote.target is not None:
+            status = "ok" if quote.target == current else "check"
+            results[key] = {"status": status, "detail": gift_price_detail(quote)}
+
+    for offset in range(0, len(candidates), 150):
+        batch = candidates[offset:offset + 150]
+        refs = {article.upper(): article for _, child in batch for article in gift_articles(child)} if percent else {}
+        requested = {child["article"].upper(): child["article"] for _, child in batch}
+        requested.update({key: index.get(key, {}).get("article", article) for key, article in refs.items()})
+        live = index_catalog(shop.catalog(list(requested.values()), fields=("parent_article", "price", "price_old", *GIFT_FIELDS)))
+        if percent:
+            missing = {article.upper(): article for _, child in batch
+                       for article in gift_articles(live.get(child["article"].upper(), {}))
+                       if article.upper() not in requested}
+            if missing:
+                live.update(index_catalog(shop.catalog([index.get(key, {}).get("article", article)
+                                                        for key, article in missing.items()], fields=("price_old",))))
+        updates = []
+        expected = {}
+        for key, snapshot_child in batch:
+            child = live.get(snapshot_child["article"].upper())
+            if not child or str(child.get("parent_article") or "").upper() != key:
+                results[key] = {"status": "error", "detail": "Хорошоп не підтвердив зв’язок копії з оригіналом."}
+                continue
+            if not any(field in child for field in GIFT_FIELDS):
+                results[key] = {"status": "error", "detail": "Хорошоп не повернув дані про подарунки копії."}
+                continue
+            saved = ledger.get(key, {}).get(GIFT_BASE)
+            quote = gift_quote(child, live, percent, saved)
+            if quote.detail:
+                results[key] = {"status": "pending", "detail": quote.detail}
+            elif quote.target is not None:
+                # Persist the pre-promotion price before an import that could succeed without a reply.
+                if quote.surcharge and saved is None:
+                    ledger.setdefault(key, {})[GIFT_BASE] = str(quote.base)
+                if quote.target != positive_price(child.get("price")):
+                    updates.append({"article": child["article"], "price": float(quote.target)})
+                    expected[key] = (child["article"].upper(), quote)
+                else:
+                    if not quote.surcharge:
+                        ledger.get(key, {}).pop(GIFT_BASE, None)
+                    results[key] = {"status": "ok", "detail": gift_price_detail(quote)}
+            index[child["article"].upper()] = {**snapshot_child, **child}
+        if updates:
+            if save:
+                save()
+            shop.update(updates)
+            checked = index_catalog(shop.catalog([row["article"] for row in updates], fields=("parent_article", "price")))
+            for key, (article, quote) in expected.items():
+                observed = checked.get(article, {})
+                if (str(observed.get("parent_article") or "").upper() != key
+                        or positive_price(observed.get("price")) != quote.target):
+                    results[key] = {"status": "error", "detail": "Хорошоп не підтвердив роздрібну ціну копії."}
+                    continue
+                if not quote.surcharge:
+                    ledger[key].pop(GIFT_BASE, None)
+                index[article]["price"] = observed["price"]
+                results[key] = {"status": "updated", "detail": gift_price_detail(quote)}
+        if save:
+            save()
+    return results
+
+
+def gift_price_detail(quote):
+    if quote.surcharge:
+        return f"Ціна з подарунком: {quote.base:.2f} + {quote.surcharge:.2f} = {quote.target:.2f} грн."
+    return f"Базова ціна без надбавки: {quote.base:.2f} грн."
+
+
 def sync_prices(shop, products, exclusions=""):
     index = index_catalog(products)
     excluded = {part.strip().upper() for part in exclusions.splitlines() if part.strip()}
@@ -688,7 +831,7 @@ def sync_prices(shop, products, exclusions=""):
     return report
 
 
-def result_rows(products, only, plans, exclusions, ledger, report, confirmed):
+def result_rows(products, only, plans, exclusions, ledger, report, confirmed, gifts):
     index = index_catalog(products)
     by_source = {plan.source["article"].upper(): plan for plan in plans}
     skipped = {item["article"].upper(): item["reason"] for item in exclusions}
@@ -721,9 +864,14 @@ def result_rows(products, only, plans, exclusions, ledger, report, confirmed):
         if any(set(item.get("fields", [])) & {"images", *GALLERIES} for item in failures):
             photo = "error"
         pending = list(plan.pending) if plan else []
-        if any(child.get(field) for field in GIFT_FIELDS):
+        gift = gifts.get(key, {})
+        gift_status = gift.get("status")
+        if has_gift(child) or gift_status:
             fields.add("gifts")
-            pending.append("Подарунок спільний для групи. Очищення в копії також видаляє його з оригіналу.")
+        if gift_status in {"check", "error", "updated"}:
+            fields.add("price")
+        if gift_status == "pending":
+            pending.append(gift["detail"])
         if any(value for name, value in child.items() if clean_key(name) in SET_KEYS):
             fields.add("product_sets")
             pending.append("Зв’язок із комплектом потрібно звірити в Хорошопі.")
@@ -736,12 +884,14 @@ def result_rows(products, only, plans, exclusions, ledger, report, confirmed):
             status, detail = "missing", pending
         elif pending:
             status, detail = "pending", pending
-        elif article.upper() in confirmed:
+        elif gift_status == "updated" or article.upper() in confirmed:
             status, detail = "updated", []
-        elif fields:
+        elif fields - {"gifts"} or gift_status == "check":
             status, detail = "check", []
         else:
             status, detail = "ok", []
+        if gift_status in {"ok", "check", "updated"}:
+            detail.append(gift["detail"])
         rows.append({"article": article, "source": original["article"], "sku": original.get("article_for_display"),
                      "title": text_value(original.get("title")), "availability": availability(original),
                      "status": status, "photo": photo, "fields": sorted(fields), "detail": " · ".join(detail)})
@@ -830,12 +980,26 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                     for plan in candidates if plan.pending],
     })
     confirmed = set()
+    skipped = unconfirmed | {item["article"].upper() for item in exclusions}
+    gift_index = by_article.copy()
+
+    def gift_prices(write):
+        save = (lambda: progress(report, ledger)) if progress else None
+        result = reconcile_gift_prices(catalog, gift_index, options, ledger, apply=write, only=only,
+                                       skipped=skipped, save=save)
+        report["gift_prices"] = dict(Counter(value["status"] for value in result.values()))
+        report["errors"].extend({"article": gift_index[key + SUFFIX]["article"], "fields": ["price", "gifts"],
+                                 "reason": result[key]["detail"]} for key in result if result[key]["status"] == "error")
+        return result
+
     if not apply:
-        report["rows"] = result_rows(products, only, candidates, exclusions, ledger, report, confirmed)
+        gifts = gift_prices(False)
+        report["rows"] = result_rows(products, only, candidates, exclusions, ledger, report, confirmed, gifts)
         return report
     if progress:
+        gifts = gift_prices(False)
         overview = {**report, "rows": result_rows(products, only, candidates, exclusions, ledger,
-                                                  {**report, "apply": False}, confirmed)}
+                                                  {**report, "apply": False}, confirmed, gifts)}
         progress(overview, ledger)
 
     def prepare(plan):
@@ -1018,6 +1182,7 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
             checks = linked and pack_value(observed) == DAMAGED
             key = plan.source["article"].upper()
             if linked:
+                gift_index[entry["article"].upper()] = observed
                 for field, status in media.items():
                     if status == "error":
                         continue
@@ -1032,7 +1197,7 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
             if staged:
                 staged.unlink(missing_ok=True)
             if checks and "price" in entry:
-                checks = str(observed.get("price")) in {str(entry["price"]), f"{entry['price']}.0"}
+                checks = positive_price(observed.get("price")) == positive_price(entry["price"])
             if checks and plan.destination is None:
                 checks = str(observed.get("display_in_showcase")).lower() in (
                     {"1", "true"} if entry["display_in_showcase"] else {"0", "false"}
@@ -1059,5 +1224,6 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                 report["verified"] += 1
         if progress:
             progress(report, ledger)
-    report["rows"] = result_rows(products, only, candidates, exclusions, ledger, report, confirmed)
+    gifts = gift_prices(True)
+    report["rows"] = result_rows(products, only, candidates, exclusions, ledger, report, confirmed, gifts)
     return report

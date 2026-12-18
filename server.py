@@ -111,6 +111,7 @@ def require_admin(request: Request, login: HTTPBasicCredentials | None = Depends
 
 class Preferences(BaseModel):
     percent: float = Field(ge=1, le=100)
+    gift_percent: float = Field(default=DEFAULTS["gift_percent"], ge=0, le=100)
     display: bool
     absence: str = Field(min_length=1, max_length=100)
     inventory_mode: str
@@ -351,7 +352,7 @@ def save_settings(req: Preferences):
         raise HTTPException(422, "Невідомий режим обліку залишків.")
     if req.enabled and previous["approved_banner"] != VERSION:
         raise HTTPException(409, "Спочатку погодьте поточну плашку.")
-    new = {**previous, **req.model_dump(), "absence": req.absence.strip()}
+    new = {**previous, **req.model_dump(exclude_unset=True), "absence": req.absence.strip()}
     if not new["absence"]:
         raise HTTPException(422, "Вкажіть статус відсутності.")
     store(PREFS, new)

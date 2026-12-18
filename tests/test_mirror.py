@@ -1,4 +1,5 @@
 import unittest
+from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -277,7 +278,108 @@ class MirrorTests(unittest.TestCase):
         shop.snapshot.return_value = [parent, child], {"cache_hit": True}
         shared = run_sync(shop, Mock(), DEFAULTS, ledger)["rows"][0]
         self.assertEqual(shared["status"], "pending")
-        self.assertIn("оригіналу", shared["detail"])
+        self.assertIn("бракує РРЦ", shared["detail"])
+
+    def test_gift_price_replaces_the_surcharge_and_restores_the_saved_price(self):
+        parent = {**source(), PACKAGING: "Нова упаковка"}
+        child = {**parent, "article": "A-BOX-DMG", PACKAGING: "Пошкоджена упаковка",
+                 "price": 1800.75, "gifts": [{"article": "G1"}, {"article": "G2"}]}
+        gift1 = {**source("G1"), PACKAGING: "Нова упаковка", "price": 399, "price_old": 249}
+        gift2 = {**source("G2"), PACKAGING: "Нова упаковка", "price": 120, "price_old": 329}
+        live = [parent, child, gift1, gift2]
+        plan = plan_catalog(live, DEFAULTS, {}, only="A")[0][0]
+        ledger = {"A": {"signature": plan.photo_signature, "gallery": child["images"]}}
+        saved = {}
+        shop = Mock()
+        shop.snapshot.side_effect = lambda: (deepcopy(live), {"cache_hit": False})
+        shop.catalog.side_effect = lambda articles, **kwargs: deepcopy([row for row in live if row["article"] in articles])
+
+        def import_price(rows):
+            self.assertEqual(saved["A"]["gift_base_price"], "1800.75")
+            self.assertEqual(rows[0]["article"], child["article"])
+            child.update(rows[0])
+
+        shop.update.side_effect = import_price
+
+        def run(percent=50):
+            return run_sync(shop, Mock(), {**DEFAULTS, "approved_banner": VERSION, "gift_percent": percent},
+                            ledger, only="A", apply=True, progress=lambda report, state: saved.update(deepcopy(state)))
+
+        report = run()
+        self.assertEqual(report["gift_prices"], {"updated": 1})
+        self.assertEqual(child["price"], 1965.25)
+        self.assertEqual(run()["gift_prices"], {"ok": 1})
+        self.assertEqual(shop.update.call_count, 1)
+        child["gifts"] = [{"article": "G1"}]
+        run()
+        self.assertEqual(child["price"], 1925.25)
+        gift1["price_old"] = 299
+        run(25)
+        self.assertEqual(child["price"], 1875.50)
+        run(0)
+        self.assertEqual(child["price"], 1800.75)
+        self.assertNotIn("gift_base_price", ledger["A"])
+        run()
+        child["gifts"] = []
+        self.assertEqual(run()["gift_prices"], {"updated": 1})
+        self.assertEqual(child["price"], 1800.75)
+        self.assertNotIn("gift_base_price", ledger["A"])
+        self.assertEqual(parent["price"], 3499)
+
+    def test_gift_price_survives_interrupt_after_import_and_rechecks_a_stale_snapshot(self):
+        parent = {**source(), PACKAGING: "Нова упаковка"}
+        child = {**parent, "article": "A-BOX-DMG", PACKAGING: "Пошкоджена упаковка", "price": 2000,
+                 "gifts": [{"article": "G1"}]}
+        gift = {**source("G1"), PACKAGING: "Нова упаковка", "price_old": 249}
+        live = [parent, child, gift]
+        products = deepcopy(live)
+        plan = plan_catalog(products, DEFAULTS, {}, only="A")[0][0]
+        ledger = {"A": {"signature": plan.photo_signature, "gallery": child["images"]}}
+        stored = {}
+        shop = Mock()
+        shop.snapshot.side_effect = lambda: (deepcopy(products), {"cache_hit": False})
+        shop.catalog.side_effect = lambda articles, **kwargs: deepcopy([row for row in live if row["article"] in articles])
+
+        def run(state):
+            return run_sync(shop, Mock(), {**DEFAULTS, "approved_banner": VERSION}, state,
+                            only="A", apply=True, progress=lambda report, data: stored.update(deepcopy(data)))
+
+        def import_then_disconnect(rows):
+            child.update(rows[0])
+            raise CatalogError("Timed out after import")
+
+        shop.update.side_effect = import_then_disconnect
+        with self.assertRaises(CatalogError):
+            run(ledger)
+        self.assertEqual(stored["A"]["gift_base_price"], "2000")
+        self.assertEqual(child["price"], 2124.50)
+        self.assertEqual(run(deepcopy(stored))["gift_prices"], {"ok": 1})
+        self.assertEqual(shop.update.call_count, 1)
+        child["gifts"] = []
+        shop.update.side_effect = lambda rows: child.update(rows[0])
+        self.assertEqual(run(deepcopy(stored))["gift_prices"], {"updated": 1})
+        self.assertEqual(child["price"], 2000)
+
+    def test_new_copy_gets_surcharge_from_a_gift_inherited_at_creation(self):
+        parent = {**source(), PACKAGING: "Нова упаковка", "images": [], "gifts": [{"article": "G1"}]}
+        gift = {**source("G1"), PACKAGING: "Нова упаковка", "price_old": 249}
+        live = {"A": parent, "G1": gift}
+        shop = Mock()
+        shop.snapshot.return_value = deepcopy(list(live.values())), {"cache_hit": False}
+        shop.catalog.side_effect = lambda articles, **kwargs: deepcopy([live[a] for a in articles if a in live])
+
+        def import_rows(rows):
+            for row in rows:
+                self.assertNotIn("gifts", row)
+                child = live.setdefault(row["article"], {**parent, "images": []})
+                child.update(row)
+
+        shop.update.side_effect = import_rows
+        report = run_sync(shop, Mock(), {**DEFAULTS, "approved_banner": VERSION}, {}, only="A", apply=True)
+
+        self.assertEqual(report["gift_prices"], {"updated": 1})
+        self.assertEqual(live["A-BOX-DMG"]["price"], 2458.50)
+        self.assertEqual(live["A-BOX-DMG"]["gifts"], [{"article": "G1"}])
 
     def test_set_registry_detects_only_explicit_copy_members(self):
         with TemporaryDirectory() as directory:
