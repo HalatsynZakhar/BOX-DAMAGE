@@ -49,7 +49,7 @@ EXPORT_METADATA = {
 HANDLED_FIELDS = {"parent_article", "images", *GALLERIES, "characteristics", "wholesale_prices"}
 DEFAULTS = {
     "percent": 50, "display": False, "absence": "Немає в наявності",
-    "inventory_mode": "presence", "daily_hour": 3, "enabled": False,
+    "inventory_mode": "presence", "enabled": False,
     "approved_banner": "", "exclusions": "",
 }
 
@@ -397,8 +397,8 @@ class Horoshop:
         if self.on_rate_limit:
             self.on_rate_limit(0)
 
-    def snapshot(self, force=False):
-        max_age = 60 if force else self.snapshot_max_age
+    def snapshot(self, force=False, hourly=False):
+        max_age = 60 if force else (3600 if hourly else self.snapshot_max_age)
         return self._hub_snapshot("full", max_age, "BOX-DAMAGE")
 
     def price_snapshot(self):
@@ -545,17 +545,41 @@ class PhotoStore:
     def remote_fingerprint(self, link):
         return self.fingerprint(self.download(link))
 
+    @lru_cache(maxsize=512)
+    def remote_digest(self, link):
+        return hashlib.sha256(self.download(link)).digest()
+
     def matches(self, expected, observed):
         if len(expected) != len(observed):
             return False
         for wanted, actual in zip(expected, observed, strict=True):
             if wanted == actual:
                 continue
-            target = self.fingerprint(wanted.read_bytes()) if isinstance(wanted, Path) else self.remote_fingerprint(wanted)
+            if isinstance(wanted, Path):
+                target = self.fingerprint(wanted.read_bytes())
+            elif isinstance(wanted, bytes):
+                target = self.fingerprint(wanted)
+            else:
+                target = self.remote_fingerprint(wanted)
             current = self.remote_fingerprint(actual)
             if sum(abs(a - b) for a, b in zip(target, current, strict=True)) > len(target) * 8:
                 return False
         return True
+
+    def gallery_status(self, expected, observed, *, keep_first=False):
+        if self.matches(expected, observed):
+            return "ok"
+        if not observed or len(observed) >= len(expected):
+            return "error"
+        prefix = 1 if keep_first else 0
+        unique = list(expected[:prefix])
+        digests = set()
+        for link in expected[prefix:]:
+            digest = self.remote_digest(link)
+            if digest not in digests:
+                unique.append(link)
+                digests.add(digest)
+        return "optimized" if self.matches(unique, observed) else "error"
 
     def publish(self, name, data):
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -573,8 +597,12 @@ class PhotoStore:
             raise
         return path, link
 
-    def stage(self, plan):
-        data = render_banner(self.download(plan.banner_source))
+    def banner(self, plan):
+        return render_banner(self.download(plan.banner_source))
+
+    def stage(self, plan, data=None):
+        if data is None:
+            data = self.banner(plan)
         # An underscore keeps these temporary images out of the main photo feed.
         prefix = hashlib.sha256(plan.update["article"].encode()).hexdigest()[:24]
         path, link = self.publish(f"{prefix}_{plan.photo_signature[:24]}.jpg", data)
@@ -650,11 +678,64 @@ def sync_prices(shop, products, exclusions=""):
     return report
 
 
+def result_rows(products, only, plans, exclusions, ledger, report, confirmed):
+    index = index_catalog(products)
+    by_source = {plan.source["article"].upper(): plan for plan in plans}
+    skipped = {item["article"].upper(): item["reason"] for item in exclusions}
+    reasons = {}
+    for item in report["errors"]:
+        reasons.setdefault(item["article"].upper(), []).append(item)
+    rows = []
+    for key, original in index.items():
+        if is_damaged(original) or not matches_article(original, only):
+            continue
+        article = original["article"] + SUFFIX
+        plan = by_source.get(key)
+        record = ledger.get(key, {})
+        failures = reasons.get(article.upper(), []) + reasons.get(key, [])
+        fields = set(plan.update) - {"article"} if plan else set()
+        if plan and plan.images:
+            fields.add("images")
+        fields.update(field for item in failures for field in item.get("fields", []))
+        expected_photo = plan.banner_source if plan else product_images(original, None)[1]
+        photo = record.get("photo_status", "ok")
+        if "optimized" in (record.get("gallery_statuses") or {}).values():
+            photo = "optimized"
+        if fields.intersection(GALLERIES) and not report["apply"]:
+            photo = "check"
+        if not expected_photo:
+            photo = "missing"
+        elif plan and plan.images and (not report["apply"] or record.get("signature") != plan.photo_signature):
+            photo = "check"
+        if any(set(item.get("fields", [])) & {"images", *GALLERIES} for item in failures):
+            photo = "error"
+        pending = plan.pending if plan else []
+        if key in skipped:
+            status, detail = "skipped", [skipped[key]]
+            photo = "check"
+        elif failures:
+            status, detail = "error", [item["reason"] for item in failures]
+        elif key + SUFFIX not in index and article.upper() not in confirmed:
+            status, detail = "missing", pending
+        elif pending:
+            status, detail = "pending", pending
+        elif article.upper() in confirmed:
+            status, detail = "updated", []
+        elif fields:
+            status, detail = "check", []
+        else:
+            status, detail = "ok", []
+        rows.append({"article": article, "source": original["article"], "sku": original.get("article_for_display"),
+                     "title": text_value(original.get("title")), "availability": availability(original),
+                     "status": status, "photo": photo, "fields": sorted(fields), "detail": " · ".join(detail)})
+    return rows
+
+
 def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progress=None, promotion_galleries=None,
-             force=False):
+             force=False, hourly=False):
     if apply and options["approved_banner"] != VERSION:
         raise CatalogError("Спочатку погодьте поточний вигляд плашки.")
-    products, snapshot = catalog.snapshot(force=force)
+    products, snapshot = catalog.snapshot(force=force, hourly=hourly)
     by_article = index_catalog(products)
     if apply and snapshot["cache_hit"]:
         # A copy created after the shared snapshot must retain its independent fields.
@@ -693,7 +774,7 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                 else:
                     unconfirmed.add(key)
                     report["packaging"]["failed"] += 1
-                    report["errors"].append({"article": row["article"],
+                    report["errors"].append({"article": row["article"], "fields": [PACKAGING],
                                              "reason": f"Хорошоп не підтвердив стан упаковки «{row[PACKAGING]}»"})
             if progress:
                 progress(report, ledger)
@@ -712,7 +793,9 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
         "pending": [{"article": plan.update["article"], "reason": "; ".join(plan.pending)}
                     for plan in candidates if plan.pending],
     })
+    confirmed = set()
     if not apply:
+        report["rows"] = result_rows(products, only, candidates, exclusions, ledger, report, confirmed)
         return report
     if progress:
         progress(report, ledger)
@@ -722,20 +805,39 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
         try:
             staged = None
             if plan.images:
-                staged, entry["images"] = photos.stage(plan)
-            return plan, entry, staged, None
+                banner = photos.banner(plan)
+                if plan.destination and plan.destination.get("images"):
+                    try:
+                        status = photos.gallery_status([banner, *plan.images[1:]], plan.destination["images"],
+                                                       keep_first=True)
+                    except (CatalogError, OSError, ValueError, requests.RequestException):
+                        status = "error"
+                    if status in {"ok", "optimized"}:
+                        return plan, entry, None, status, None
+                staged, entry["images"] = photos.stage(plan, banner)
+            return plan, entry, staged, None, None
         except (CatalogError, OSError, ValueError, requests.RequestException) as error:
-            return plan, entry, None, str(error)
+            return plan, entry, None, None, str(error)
 
     for offset in range(0, len(plans), 25):
         batch = plans[offset:offset + 25]
         prepared = []
         photo_failures = set()
         with ThreadPoolExecutor(max_workers=4) as executor:
-            for plan, entry, staged, error in executor.map(prepare, batch):
+            for plan, entry, staged, photo_status, error in executor.map(prepare, batch):
+                if photo_status:
+                    record = ledger.setdefault(plan.source["article"].upper(), {})
+                    record.update(signature=plan.photo_signature, gallery=plan.destination["images"],
+                                  photo_status=photo_status)
+                    record.pop("first", None)
+                    if len(entry) == 1:
+                        confirmed.add(entry["article"].upper())
+                        report["verified"] += 1
+                        continue
                 if error is not None:
                     photo_failures.add(entry["article"])
-                    report["errors"].append({"article": entry["article"], "reason": f"Перше фото. {error}"})
+                    report["errors"].append({"article": entry["article"], "fields": ["images"],
+                                             "reason": f"Перше фото. {error}"})
                 if error is None or len(entry) > 1:
                     prepared.append((plan, entry, staged))
         if not prepared:
@@ -785,11 +887,44 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                     staged.unlink(missing_ok=True)
             prepared = [item for item in prepared if item[1]["article"] not in rejected]
 
+        ranked = [(plan, entry) for plan, entry, _ in prepared if "popularity" in entry]
+        if ranked:
+            live_ranks = index_catalog(catalog.catalog([plan.source["article"] for plan, _ in ranked],
+                                                       fields=["popularity"]))
+            for plan, entry in ranked:
+                rank = live_ranks.get(plan.source["article"].upper(), {}).get("popularity")
+                if rank is None:
+                    entry.pop("popularity")
+                    report["errors"].append({"article": entry["article"], "fields": ["popularity"],
+                                             "reason": "Хорошоп не повернув популярність оригіналу"})
+                else:
+                    entry["popularity"] = plan.source["popularity"] = rank
+
         entries = [entry for _, entry, _ in prepared if len(entry) > 1]
         if entries:
             catalog.update(entries)
         verified = {row["article"].upper(): row for row in catalog.catalog(
             [entry["article"] for _, entry, _ in prepared])}
+
+        rank_checks = [(plan, entry, verified[entry["article"].upper()]) for plan, entry, _ in prepared
+                       if entry["article"].upper() in verified and "popularity" in plan.source
+                       and plan.source["popularity"] != verified[entry["article"].upper()].get("popularity")]
+        if rank_checks:
+            latest = index_catalog(catalog.catalog([plan.source["article"] for plan, _, _ in rank_checks],
+                                                   fields=["popularity"]))
+            rank_updates = []
+            for plan, entry, observed in rank_checks:
+                rank = latest.get(plan.source["article"].upper(), {}).get("popularity")
+                if rank is None:
+                    continue
+                plan.source["popularity"] = rank
+                if rank != observed.get("popularity"):
+                    rank_updates.append({"article": entry["article"], "popularity": rank})
+            if rank_updates:
+                catalog.update(rank_updates)
+                for row in catalog.catalog([item["article"] for item in rank_updates], fields=["popularity"]):
+                    if row["article"].upper() in verified and "popularity" in row:
+                        verified[row["article"].upper()]["popularity"] = row["popularity"]
 
         def verify_media(item):
             plan, entry, staged = item
@@ -803,18 +938,18 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                 expected["images"] = [staged, *plan.images[1:]]
             elif "images" in entry:
                 expected["images"] = entry["images"].get("links", [])
-            failed = {}
+            statuses = {}
             for field, links in expected.items():
                 try:
-                    if not photos.matches(links, actual.get(field) or []):
-                        failed[field] = None
+                    statuses[field] = photos.gallery_status(links, actual.get(field) or [], keep_first=field == "images")
                 except (CatalogError, OSError, ValueError, requests.RequestException):
-                    failed[field] = None
-            return failed
+                    statuses[field] = "error"
+            return statuses
 
         with ThreadPoolExecutor(max_workers=4) as executor:
-            media_errors = list(executor.map(verify_media, prepared))
-        retry = [item for item, errors in zip(prepared, media_errors, strict=True) if item[2] and "images" in errors]
+            media_statuses = list(executor.map(verify_media, prepared))
+        retry = [item for item, statuses in zip(prepared, media_statuses, strict=True)
+                 if item[2] and statuses.get("images") == "error"]
         if retry:
             replacements = []
             retry_entries = []
@@ -831,11 +966,11 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                     catalog.update(retry_entries)
                     verified.update(index_catalog(catalog.catalog([row["article"] for row in retry_entries])))
                     with ThreadPoolExecutor(max_workers=4) as executor:
-                        media_errors = list(executor.map(verify_media, prepared))
+                        media_statuses = list(executor.map(verify_media, prepared))
             finally:
                 for file in replacements:
                     file.unlink(missing_ok=True)
-        for (plan, entry, staged), media in zip(prepared, media_errors, strict=True):
+        for (plan, entry, staged), media in zip(prepared, media_statuses, strict=True):
             observed = verified.get(entry["article"].upper())
             linked = observed and (
                 str(observed.get("parent_article") or "").upper() == plan.source["article"].upper()
@@ -843,6 +978,21 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
             if linked and plan.destination is None:
                 coverage[availability(plan.source)]["linked"] += 1
             checks = linked and pack_value(observed) == DAMAGED
+            key = plan.source["article"].upper()
+            if linked:
+                for field, status in media.items():
+                    if status == "error":
+                        continue
+                    record = ledger.setdefault(key, {})
+                    if field in GALLERIES:
+                        links = entry.get(field, {}).get("links", plan.source.get(field) or [])
+                        record[field] = {"source": links, "copy": observed.get(field) or []}
+                        record.setdefault("gallery_statuses", {})[field] = status
+                    elif staged:
+                        record.update(signature=plan.photo_signature, gallery=observed["images"], photo_status=status)
+                        record.pop("first", None)
+            if staged:
+                staged.unlink(missing_ok=True)
             if checks and "price" in entry:
                 checks = str(observed.get("price")) in {str(entry["price"]), f"{entry['price']}.0"}
             if checks and plan.destination is None:
@@ -851,32 +1001,25 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                 )
                 if options["inventory_mode"] == "presence":
                     checks = checks and text_value(observed.get("presence")) == options["absence"]
-            differences = {**changes_between(plan.source, observed), **media} if checks else {}
+            differences = changes_between(plan.source, observed) if checks else {}
+            differences.update({field: None for field, status in media.items() if status == "error"})
             if checks and observed.get("wholesale_prices"):
                 differences["wholesale_prices"] = []
-            galleries = {field: entry[field].get("links", []) for field in GALLERIES if field in entry}
             checks = checks and not differences
             if not checks:
                 reason = "Хорошоп не підтвердив усі поля копії"
                 if differences:
                     reason += ": " + ", ".join(sorted(differences))
-                report["errors"].append({"article": entry["article"], "reason": reason})
+                report["errors"].append({"article": entry["article"], "reason": reason, "fields": sorted(differences)})
                 continue
-            key = plan.source["article"].upper()
-            if staged or plan.price_pending or galleries:
-                record = ledger.setdefault(key, {})
-                if plan.price_pending:
-                    record["price_pending"] = True
-                for field, links in galleries.items():
-                    record[field] = {"source": links, "copy": observed.get(field) or []}
-            if staged:
-                record.update(signature=plan.photo_signature, gallery=observed["images"])
-                record.pop("first", None)
-                staged.unlink(missing_ok=True)
+            if plan.price_pending:
+                ledger.setdefault(key, {})["price_pending"] = True
             if "price" in entry and key in ledger:
                 ledger[key].pop("price_pending", None)
             if entry["article"] not in photo_failures:
+                confirmed.add(entry["article"].upper())
                 report["verified"] += 1
         if progress:
             progress(report, ledger)
+    report["rows"] = result_rows(products, only, candidates, exclusions, ledger, report, confirmed)
     return report

@@ -119,6 +119,10 @@ class MirrorTests(unittest.TestCase):
         meta["age_seconds"] = 300
         with self.assertRaises(CatalogError):
             shop.snapshot(force=True)
+        meta["age_seconds"] = 2400
+        shop.snapshot(hourly=True)
+        self.assertEqual(shop.session.get.call_args.kwargs["params"],
+                         {"type": "full", "max_age": 3600, "client": "BOX-DAMAGE"})
 
     def test_price_snapshot_accepts_a_reused_full_export_with_price_fields(self):
         shop = Horoshop({"horoshop": {"domain": "https://attoys.com.ua", "login": "test", "password": "test"}})
@@ -240,14 +244,14 @@ class MirrorTests(unittest.TestCase):
         shop.snapshot.return_value = [parent, child], {"cache_hit": False}
         shop.catalog.return_value = [{**child, "images": ["box-photo"]}]
         photos = Mock()
-        photos.matches.return_value = True
+        photos.gallery_status.return_value = "ok"
 
         report = run_sync(shop, photos, {**DEFAULTS, "approved_banner": VERSION}, {}, apply=True)
 
         shop.update.assert_called_once_with(
             [{"article": "A-BOX-DMG", "images": {"links": ["box-photo"], "override": True}}]
         )
-        photos.matches.assert_called_once_with(["box-photo"], ["box-photo"])
+        photos.gallery_status.assert_called_once_with(["box-photo"], ["box-photo"], keep_first=True)
         photos.stage.assert_not_called()
         self.assertEqual(report["verified"], 1)
         self.assertEqual(len(report["pending"]), 1)
@@ -265,8 +269,60 @@ class MirrorTests(unittest.TestCase):
 
         shop.update.assert_called_once_with([{"article": "A-BOX-DMG", "brand": "Новий бренд"}])
         self.assertEqual(report["verified"], 0)
-        self.assertEqual(report["errors"], [{"article": "A-BOX-DMG",
+        self.assertEqual(report["errors"], [{"article": "A-BOX-DMG", "fields": ["images"],
                                              "reason": "Перше фото. Фото тимчасово недоступне."}])
+
+    def test_duplicate_photos_are_ok_only_when_all_distinct_frames_are_present_in_order(self):
+        data = {}
+        for name, color in (("badge", "white"), ("a", "red"), ("b", "blue")):
+            image = BytesIO()
+            Image.new("RGB", (70, 70), color).save(image, "JPEG")
+            data[name] = image.getvalue()
+        data["duplicate-a"] = data["a"]
+        store = PhotoStore({"photo_directory": ".", "photo_base_url": "https://attoys.com.ua"}, "https://attoys.com.ua")
+        expected = ["badge", "a", "b", "duplicate-a"]
+        with patch.object(store, "download", side_effect=data.__getitem__):
+            self.assertEqual(store.gallery_status(expected, ["badge", "a", "b"], keep_first=True), "optimized")
+            self.assertEqual(store.gallery_status(expected, ["badge", "b", "a"], keep_first=True), "error")
+            self.assertEqual(store.gallery_status(expected, ["badge", "a"], keep_first=True), "error")
+            self.assertEqual(store.gallery_status(expected, expected, keep_first=True), "ok")
+
+    def test_recheck_accepts_optimized_existing_gallery_without_writing_photos(self):
+        parent = {**source(), "images": ["hero", "a", "a"], PACKAGING: "Нова упаковка"}
+        child = {**parent, "article": "A-BOX-DMG", "images": ["banner", "a"], PACKAGING: "Пошкоджена упаковка"}
+        shop = Mock()
+        shop.snapshot.return_value = [parent, child], {"cache_hit": True}
+        photos = Mock()
+        photos.gallery_status.return_value = "optimized"
+        ledger = {}
+
+        report = run_sync(shop, photos, {**DEFAULTS, "approved_banner": VERSION}, ledger, apply=True)
+
+        shop.update.assert_not_called()
+        shop.catalog.assert_not_called()
+        photos.stage.assert_not_called()
+        self.assertEqual(ledger["A"]["photo_status"], "optimized")
+        self.assertEqual(report["rows"][0]["photo"], "optimized")
+        self.assertEqual(report["rows"][0]["status"], "updated")
+        self.assertFalse(plan_catalog([parent, child], DEFAULTS, ledger)[0])
+
+    def test_popularity_write_rechecks_original_and_accepts_an_updated_shared_rank(self):
+        parent = {**source(), PACKAGING: "Нова упаковка", "popularity": 10}
+        child = {**parent, "article": "A-BOX-DMG", PACKAGING: "Пошкоджена упаковка", "popularity": 3}
+        plan = plan_catalog([parent, child], DEFAULTS, {})[0][0]
+        ledger = {"A": {"signature": plan.photo_signature, "gallery": child["images"]}}
+        shop = Mock()
+        shop.snapshot.return_value = [parent, child], {"cache_hit": False}
+        shop.catalog.side_effect = [
+            [{"article": "A", "popularity": 20}], [{**child, "popularity": 30}],
+            [{"article": "A", "popularity": 30}],
+        ]
+
+        report = run_sync(shop, Mock(), {**DEFAULTS, "approved_banner": VERSION}, ledger, apply=True)
+
+        shop.update.assert_called_once_with([{"article": "A-BOX-DMG", "popularity": 20}])
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["rows"][0]["fields"], ["popularity"])
 
     def test_copies_price_levels_but_clears_quantity_discounts(self):
         parent = {**source(), "price_levels": [{"level_id": 4, "price": 999}, {"level_id": 3, "price": 1250}],

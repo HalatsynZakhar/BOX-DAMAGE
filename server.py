@@ -1,4 +1,4 @@
-"""ATTOYS admin panel and the daily damaged-box reconciliation."""
+"""ATTOYS admin panel and the hourly damaged-box reconciliation."""
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from hmac import compare_digest
@@ -8,7 +8,6 @@ import logging
 from pathlib import Path
 import subprocess
 from threading import Event, Lock, Thread
-from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
@@ -25,10 +24,12 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 PREFS = DATA / "box_settings.json"
 JOURNAL = DATA / "last_run.json"
+RESULTS = DATA / "catalog_results.json"
+HOURLY = DATA / "hourly.json"
 LEDGER = DATA / "photos.json"
 PRICE_JOURNAL = DATA / "price_sync.json"
 PRICE_INTERVAL = timedelta(minutes=10)
-ZONE = ZoneInfo("Europe/Kyiv")
+FULL_INTERVAL = timedelta(hours=1)
 LOG = logging.getLogger(__name__)
 LOCK = Lock()
 STOP = Event()
@@ -90,7 +91,6 @@ class Preferences(BaseModel):
     display: bool
     absence: str = Field(min_length=1, max_length=100)
     inventory_mode: str
-    daily_hour: int = Field(ge=0, le=23)
     enabled: bool
     exclusions: str = Field(default="", max_length=100_000)
 
@@ -114,7 +114,10 @@ def launch(apply, article="", scheduled=False, force=False):
         raise HTTPException(409, "Поточна плашка ще не погоджена.")
     report = {"running": True, "apply": apply, "scheduled": scheduled, "article": article, "force": force,
               "started_at": datetime.now(timezone.utc).isoformat()}
-    waiting_until = read_json(JOURNAL, {}).get("waiting_until")
+    previous = read_json(JOURNAL, {})
+    if "results_version" in previous:
+        report["results_version"] = previous["results_version"]
+    waiting_until = previous.get("waiting_until")
     retry_at = datetime.fromisoformat(waiting_until) if waiting_until else None
     if retry_at and retry_at > datetime.now(timezone.utc):
         report["waiting_until"] = waiting_until
@@ -146,9 +149,13 @@ def launch(apply, article="", scheduled=False, force=False):
                 report["result"] = result
                 store(JOURNAL, report)
 
-            report["result"] = run_sync(shop, images, options, ledger, apply=apply,
-                                        only=article, progress=save_progress,
-                                        promotion_galleries=promotion_galleries(runtime), force=force)
+            with closing(shop.session):
+                result = run_sync(shop, images, options, ledger, apply=apply,
+                                  only=article, progress=save_progress, hourly=scheduled,
+                                  promotion_galleries=promotion_galleries(runtime), force=force)
+            store(RESULTS, {"version": report["started_at"], "article": article,
+                            "snapshot": result["snapshot"], "rows": result.pop("rows")})
+            report.update(result=result, results_version=report["started_at"])
         except Exception as error:
             LOG.exception("Не вдалося завершити перевірку BOX-DMG")
             report["error"] = str(error)
@@ -156,8 +163,8 @@ def launch(apply, article="", scheduled=False, force=False):
             try:
                 report.update(running=False, finished_at=datetime.now(timezone.utc).isoformat())
                 store(JOURNAL, report)
-                if scheduled:
-                    store(DATA / "daily.json", {"date": datetime.now(ZONE).date().isoformat()})
+                if apply and not article:
+                    store(HOURLY, {"started_at": report["started_at"]})
             finally:
                 LOCK.release()
 
@@ -205,19 +212,22 @@ def launch_prices(options, previous):
     Thread(target=work, name="box-dmg-prices", daemon=True).start()
 
 
+def next_full_check(now, last_started):
+    return datetime.fromisoformat(last_started) + FULL_INTERVAL if last_started else now
+
+
 def scheduler():
     while not STOP.is_set():
         try:
             options = settings()
-            today = datetime.now(ZONE)
-            last = read_json(DATA / "daily.json", {}).get("date")
+            now = datetime.now(timezone.utc)
+            last = read_json(HOURLY, {}).get("started_at")
             if (options["enabled"] and options["approved_banner"] == VERSION
-                    and today.hour >= options["daily_hour"] and today.date().isoformat() != last
+                    and now >= next_full_check(now, last)
                     and not LOCK.locked()):
                 launch(True, scheduled=True)
             elif options["enabled"] and not LOCK.locked():
                 prices = read_json(PRICE_JOURNAL, {})
-                now = datetime.now(timezone.utc)
                 retry = prices.get("retry_at")
                 last_check = prices.get("checked_at")
                 if (not retry or now >= datetime.fromisoformat(retry)) and (
@@ -278,9 +288,17 @@ def state():
     report = read_json(JOURNAL, {})
     if report.get("running") and not LOCK.locked():
         report.update(running=False, error="Попередній запуск перервався. Можна повторити перевірку.")
-    return {"settings": settings(), "banner_version": VERSION, "report": report, "busy": LOCK.locked(),
+    options = settings()
+    planned = next_full_check(datetime.now(timezone.utc), read_json(HOURLY, {}).get("started_at"))
+    return {"settings": options, "banner_version": VERSION, "report": report, "busy": LOCK.locked(),
+            "next_full_at": planned.isoformat() if options["enabled"] and options["approved_banner"] == VERSION else None,
             "price_sync": read_json(PRICE_JOURNAL, {}), "revision": REVISION,
             "field_policy": {"isolated": ISOLATED_FIELDS, "inventory": INVENTORY_FIELDS}}
+
+
+@app.get("/api/results", dependencies=ADMIN)
+def results():
+    return read_json(RESULTS, {"rows": []})
 
 
 @app.put("/api/settings", dependencies=ADMIN)

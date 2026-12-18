@@ -22,7 +22,12 @@
   .banner-preview{display:block;max-width:100%;height:auto;border:1px solid #e4e8ef}
   p{margin:.6rem 0}.notice{color:#49586d}
   .error{color:#a32330}table{width:100%;border-collapse:collapse}td,th{text-align:left;border-bottom:1px solid #e3e8f0;padding:.45rem .35rem;overflow-wrap:anywhere}
+  .filters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.65rem;margin:.9rem 0}
+  .table-scroll{overflow-x:auto}.table-scroll table{min-width:680px}.ok{color:#176345}.need{color:#87520e}
+  .paging{display:flex;align-items:center;gap:.65rem;flex-wrap:wrap;margin-top:.8rem}.sku-code{display:block;font-size:.78rem;color:#49586d}
+  [hidden]{display:none!important}
   @media(max-width:750px){.layout{grid-template-columns:1fr}}
+  @media(max-width:650px){.filters{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>
 <header><strong>ATTOYS · BOX-DAMAGE</strong></header>
 <main>
@@ -38,10 +43,9 @@
       <label>Стартова ціна, % від РРЦ<input name="percent" type="number" min="1" max="100" step="0.01" required></label>
       <label>Режим наявності<select name="inventory_mode"><option value="presence">Статус наявності</option><option value="quantity">Складський облік кількості</option></select></label>
       <label>Статус нової модифікації<input name="absence" required maxlength="100"></label>
-      <label>Година щоденної перевірки за Києвом<input name="daily_hour" type="number" min="0" max="23" required></label>
       <label>Винятки, по одному артикулу на рядок<textarea name="exclusions" rows="3"></textarea></label>
       <label class="check"><input name="display" type="checkbox"> Відображати нові модифікації</label>
-      <label class="check"><input name="enabled" type="checkbox"> Автоматично звіряти каталог і ціни</label>
+      <label class="check"><input name="enabled" type="checkbox"> Повна звірка щогодини, перевірка цін кожні 10 хвилин</label>
       <div><button class="primary">Зберегти</button></div>
     </form>
     <p><a href="#isolated-fields">Ізольовані поля копії</a></p>
@@ -85,8 +89,38 @@
     <button id="force" class="primary">Примусова синхронізація</button>
   </div>
   <p id="note" class="notice" role="status"></p>
+  <p id="next-full" class="notice"></p>
   <p id="price-status" class="notice"></p>
   <div id="report"></div>
+</section>
+<section class="card" id="catalog-results" hidden>
+  <h2>Результати звірки</h2>
+  <p class="notice" id="results-source"></p>
+  <form id="filter-results" class="filters">
+    <label>Артикул або назва<input name="search" type="search"></label>
+    <label>Результат<select name="status">
+      <option value="">Усі</option><option value="error">Помилки</option><option value="pending">Потребують доповнення</option>
+      <option value="missing">Без копії</option><option value="check">До оновлення</option><option value="updated">Оновлені / підтверджені</option>
+      <option value="ok">Без змін</option><option value="skipped">Винятки</option>
+    </select></label>
+    <label>Фотографії<select name="photo">
+      <option value="">Усі</option><option value="ok">ОК</option><option value="optimized">ОК · дублікати об’єднані</option>
+      <option value="missing">Бракує фото оригіналу</option><option value="check">Потребують звірки</option><option value="error">Є розбіжність</option>
+    </select></label>
+    <label>Поле<select name="field"><option value="">Усі поля</option></select></label>
+    <label>Наявність оригіналу<select name="availability"><option value="">Усі статуси</option></select></label>
+    <div class="actions"><button type="button" id="reset-filters">Скинути фільтри</button></div>
+  </form>
+  <p id="result-count" class="notice" aria-live="polite"></p>
+  <div class="table-scroll">
+    <table id="result-table" aria-label="Результати звірки за артикулами">
+      <thead><tr><th scope="col">Артикул і назва</th><th scope="col">Наявність</th><th scope="col">Результат</th><th scope="col">Фото</th><th scope="col">Поля та деталі</th></tr></thead>
+      <tbody id="result-rows"></tbody>
+    </table>
+  </div>
+  <div class="paging" id="result-pages">
+    <button type="button" id="previous-page">Назад</button><span id="current-page"></span><button type="button" id="next-page">Далі</button>
+  </div>
 </section>
 </div>
 <article id="guide" class="card guide" aria-labelledby="guide-title" hidden>
@@ -122,7 +156,7 @@
   </section>
   <section>
     <h3>Перше фото</h3>
-    <p>Копія отримує JPG 1500 × 1500 із діагональною червоною плашкою на першому фото. Порядок інших фото зберігається, включно з повторами JPEG в оригіналі. На вкладці «Керування» доступна мініатюра 120 × 120. Кожна нова версія плашки потребує погодження перед записом.</p>
+    <p>Копія отримує JPG 1500 × 1500 із діагональною червоною плашкою на першому фото. Решта фото зберігають вихідний порядок. Якщо Хорошоп об’єднав однакові файли і всі різні кадри присутні у правильному порядку, панель показує «ОК · дублікати об’єднані». На вкладці «Керування» доступна мініатюра 120 × 120.</p>
     <p>Коли РРЦ або фото бракує, нова копія створюється прихованою і потрапляє до списку «Потребують доповнення». Після появи даних наступна звірка додає фото або заповнює стартову ціну, якщо її ще не встановили вручну.</p>
   </section>
   <section>
@@ -132,7 +166,7 @@
       <li>«Переглянути зміни» читає каталог і показує заплановані дії. «Застосувати зміни» записує їх у Хорошоп і перевіряє результат повторним читанням.</li>
       <li>«Примусова синхронізація» негайно запускає звірку зі знімком ExportHub віком до хвилини. Поле артикула визначає, чи звіряти одну групу або весь каталог.</li>
       <li>Звичайна звірка бере повний знімок із ExportHub. Запити до API Хорошопу використовуються для запису й точкової перевірки артикулів.</li>
-      <li>Щоденне застосування запускає звірку від указаної години за Києвом. Поки триває перевірка, кнопки запуску недоступні.</li>
+      <li>Автоматична повна звірка запускається щогодини й використовує спільний повний знімок ExportHub віком до години. У звіті можна шукати артикул або назву і фільтрувати результат, фото, поле чи наявність.</li>
       <li>Під час обмеження запитів Хорошопом панель показує час наступної спроби. Сервіс продовжує поточний запуск автоматично.</li>
     </ol>
   </section>
@@ -159,7 +193,25 @@
   const approve = document.querySelector('#approve');
   let current;
   let edited = false;
-  const settingsFields = ['percent','inventory_mode','absence','daily_hour','exclusions','display','enabled'];
+  let catalogResults;
+  let page = 0;
+  const pageSize = 50;
+  const filters = document.querySelector('#filter-results');
+  const statusText = {
+    error:'Помилка', pending:'Потребує доповнення', missing:'Без копії', check:'До оновлення',
+    updated:'Підтверджено', ok:'Без змін', skipped:'Виняток',
+  };
+  const photoText = {
+    error:'Є розбіжність', missing:'Бракує фото оригіналу', check:'Потребує звірки',
+    ok:'ОК', optimized:'ОК · дублікати об’єднані',
+  };
+  const fieldText = {
+    popularity:'Популярність', images:'Фотографії', gallery_common:'Спільна галерея', gallery_360:'Огляд 360',
+    price_levels:'Цінові рівні MONO / B2B', price_old:'Стара ціна', characteristics:'Характеристики',
+  };
+  const collator = new Intl.Collator('uk', {numeric:true, sensitivity:'base'});
+  const dateLabel = (value) => new Date(value).toLocaleString('uk-UA', {timeZone:'Europe/Kyiv'});
+  const settingsFields = ['percent','inventory_mode','absence','exclusions','display','enabled'];
   form.addEventListener('input', () => { edited = true; });
   async function request(path, method = 'GET', body) {
     const response = await fetch(path, {method, headers: body ? {'Content-Type':'application/json'} : {}, body: body ? JSON.stringify(body) : undefined});
@@ -215,6 +267,73 @@
     }
     document.querySelector('#inventory-fields').textContent = policy.inventory.join(', ');
   }
+  function renderResults() {
+    if (!catalogResults) return;
+    const {search, status, photo, field, availability} = Object.fromEntries(new FormData(filters));
+    const query = search.trim().toLocaleLowerCase('uk');
+    const matches = catalogResults.rows.filter(item =>
+      (!status || item.status === status) && (!photo || item.photo === photo) &&
+      (!field || item.fields.includes(field)) && (!availability || item.availability === availability) &&
+      (!query || [item.sku, item.title, item.source, item.article].some(value =>
+        String(value ?? '').toLocaleLowerCase('uk').includes(query))));
+    const pages = Math.ceil(matches.length / pageSize);
+    page = Math.max(0, Math.min(page, pages - 1));
+    const body = document.querySelector('#result-rows');
+    body.replaceChildren();
+    for (const item of matches.slice(page * pageSize, (page + 1) * pageSize)) {
+      const row = body.insertRow();
+      const product = row.insertCell();
+      const name = document.createElement('strong');
+      name.textContent = [item.sku, item.title].filter(Boolean).join(' · ');
+      const internal = document.createElement('span');
+      internal.className = 'sku-code';
+      internal.textContent = item.article;
+      product.append(name, internal);
+      row.insertCell().textContent = item.availability;
+      const statusCell = row.insertCell();
+      statusCell.textContent = statusText[item.status];
+      statusCell.className = item.status === 'error' ? 'error' : item.status === 'updated' ? 'ok' : '';
+      const photoCell = row.insertCell();
+      photoCell.textContent = photoText[item.photo];
+      photoCell.className = ['ok', 'optimized'].includes(item.photo) ? 'ok' : item.photo === 'error' ? 'error' : 'need';
+      row.insertCell().textContent = [item.fields.map(key => fieldText[key] || key).join(', '), item.detail]
+        .filter(Boolean).join(' · ');
+    }
+    document.querySelector('#result-count').textContent = matches.length
+      ? 'Знайдено ' + matches.length + ' із ' + catalogResults.rows.length
+      : 'За цими фільтрами артикулів немає.';
+    document.querySelector('#result-table').hidden = !matches.length;
+    document.querySelector('#result-pages').hidden = pages < 2;
+    document.querySelector('#previous-page').disabled = page === 0;
+    document.querySelector('#next-page').disabled = page >= pages - 1;
+    document.querySelector('#current-page').textContent = (page + 1) + ' / ' + pages;
+  }
+  function setCatalogResults(result) {
+    catalogResults = result;
+    const order = Object.keys(statusText);
+    result.rows.sort((a,b) => order.indexOf(a.status) - order.indexOf(b.status) ||
+      collator.compare(a.sku || a.article, b.sku || b.article));
+    for (const [key, values, labels] of [
+      ['field', [...Object.keys(fieldText), ...result.rows.flatMap(item => item.fields)], fieldText],
+      ['availability', result.rows.map(item => item.availability), {}],
+    ]) {
+      const select = filters.elements[key];
+      const previous = select.value;
+      select.length = 1;
+      const sorted = [...new Set(values)].sort((a,b) => collator.compare(labels[a] || a, labels[b] || b));
+      for (const value of sorted) select.add(new Option(labels[value] || value, value));
+      if (sorted.includes(previous)) select.value = previous;
+    }
+    document.querySelector('#results-source').textContent =
+      (result.article ? 'Артикул ' + result.article : 'Весь каталог') + ' · ' + dateLabel(result.snapshot.exported_at);
+    document.querySelector('#catalog-results').hidden = false;
+    renderResults();
+  }
+  filters.addEventListener('submit', event => event.preventDefault());
+  filters.addEventListener('input', () => { page = 0; renderResults(); });
+  document.querySelector('#reset-filters').addEventListener('click', () => { filters.reset(); page = 0; renderResults(); });
+  document.querySelector('#previous-page').addEventListener('click', () => { page--; renderResults(); });
+  document.querySelector('#next-page').addEventListener('click', () => { page++; renderResults(); });
   async function refresh() {
     current = await request('/api/state');
     if (!document.querySelector('#isolated-field-rows').rows.length) showFieldPolicy(current.field_policy);
@@ -228,6 +347,8 @@
     document.querySelector('#apply').disabled = !approved || current.busy;
     document.querySelector('#force').disabled = !approved || current.busy;
     document.querySelector('#preview').disabled = current.busy;
+    document.querySelector('#next-full').textContent = current.next_full_at
+      ? 'Наступна повна звірка · ' + dateLabel(current.next_full_at) : 'Автоматична повна звірка вимкнена.';
     const prices = current.price_sync;
     const priceStatus = document.querySelector('#price-status');
     priceStatus.hidden = !prices.checked_at;
@@ -271,13 +392,16 @@
         reportNode.append(status);
       }
       coverage(result.coverage);
-      rows([...result.errors.slice(0, 30), ...result.examples, ...result.exclusions.slice(0, 30)]);
-      if (result.pending?.length) {
+      if (!last.results_version) rows([...result.errors.slice(0, 30), ...result.examples, ...result.exclusions.slice(0, 30)]);
+      if (!last.results_version && result.pending?.length) {
         const heading = document.createElement('h3');
         heading.textContent = 'Потребують доповнення (' + result.pending.length + ')';
         reportNode.append(heading);
         rows(result.pending);
       }
+    }
+    if (last.results_version && last.results_version !== catalogResults?.version) {
+      setCatalogResults(await request('/api/results'));
     }
   }
   async function action(callback, success) {
