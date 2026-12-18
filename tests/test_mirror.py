@@ -1,8 +1,11 @@
 import unittest
+from io import BytesIO
 from unittest.mock import Mock, patch
 
+from PIL import Image
+
 from banner import VERSION
-from mirror import (DEFAULTS, PACKAGING, Horoshop, changes_between, copy_coverage,
+from mirror import (DEFAULTS, PACKAGING, CatalogError, Horoshop, PhotoStore, changes_between, copy_coverage,
                     initial_price, packaging_updates, plan_catalog, run_sync)
 
 
@@ -29,7 +32,7 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(plan.update["presence"], "Немає в наявності")
         self.assertEqual(plan.update[PACKAGING], "Пошкоджена упаковка")
         self.assertEqual(plan.update["characteristics"], {"material": "ABS"})
-        self.assertTrue(plan.update["mod_title"]["ua"].endswith("Пошкоджена упаковка"))
+        self.assertEqual(plan.update["mod_title"], parent["mod_title"])
 
     def test_current_intact_dictionary_value_remains_assigned(self):
         parent = source()
@@ -68,7 +71,8 @@ class MirrorTests(unittest.TestCase):
         ]
         observed = [{**row, PACKAGING: {"value": {"ua": row[PACKAGING]}}} for row in updates]
         shop = Mock()
-        shop.catalog.side_effect = [products, observed]
+        shop.snapshot.return_value = products, {"cache_hit": False}
+        shop.catalog.return_value = observed
         photos = Mock()
         report = run_sync(shop, photos, {**DEFAULTS, "exclusions": "A", "approved_banner": VERSION}, {}, apply=True)
 
@@ -80,7 +84,8 @@ class MirrorTests(unittest.TestCase):
 
     def test_unconfirmed_packaging_blocks_only_the_dependent_copy(self):
         shop = Mock()
-        shop.catalog.side_effect = [[source()], [source()]]
+        shop.snapshot.return_value = [source()], {"cache_hit": False}
+        shop.catalog.return_value = [source()]
         photos = Mock()
         report = run_sync(shop, photos, {**DEFAULTS, "approved_banner": VERSION}, {}, apply=True)
         self.assertEqual(report["packaging"], {"planned": 1, "verified": 0, "failed": 1})
@@ -90,11 +95,58 @@ class MirrorTests(unittest.TestCase):
 
     def test_preview_reports_blank_values_without_writing_them(self):
         shop = Mock()
-        shop.catalog.return_value = [source()]
+        shop.snapshot.return_value = [source()], {"cache_hit": True}
         report = run_sync(shop, Mock(), DEFAULTS, {})
         self.assertEqual(report["packaging"], {"planned": 1, "verified": 0, "failed": 0})
         self.assertEqual(report["create"], 1)
         shop.update.assert_not_called()
+        shop.catalog.assert_not_called()
+
+    def test_hub_snapshot_reuses_shared_export_and_refuses_stale_data(self):
+        shop = Horoshop({"horoshop": {"domain": "https://attoys.com.ua", "login": "test", "password": "test"}})
+        response = Mock(status_code=200)
+        meta = {"export_type_served": "full", "cache_hit": True, "stale": False,
+                "age_seconds": 57, "effective_exported_at": "2026-12-18T01:00:00+02:00"}
+        response.json.return_value = {"status": "OK", "meta": meta, "products": [source()]}
+        shop.session = Mock()
+        shop.session.get.return_value = response
+        rows, data = shop.snapshot(force=True)
+        self.assertEqual(rows, [source()])
+        self.assertTrue(data["cache_hit"])
+        self.assertEqual(shop.session.get.call_args.kwargs["params"],
+                         {"type": "full", "max_age": 60, "client": "BOX-DAMAGE"})
+        shop.session.post.assert_not_called()
+        meta["age_seconds"] = 300
+        with self.assertRaises(CatalogError):
+            shop.snapshot(force=True)
+
+    def test_existing_copy_missing_from_shared_snapshot_never_gets_initial_price_again(self):
+        parent = {**source(), PACKAGING: "Нова упаковка"}
+        child = {**parent, "article": "A-BOX-DMG", "price": 1200,
+                 "display_in_showcase": 1, PACKAGING: "Пошкоджена упаковка"}
+        shop = Mock()
+        shop.snapshot.return_value = [parent.copy()], {"cache_hit": True}
+        shop.catalog.side_effect = [[{"article": child["article"]}], [child]]
+        photo = Mock()
+        photo.stage.side_effect = CatalogError("Unavailable for this test")
+        report = run_sync(shop, photo, {**DEFAULTS, "approved_banner": VERSION}, {}, apply=True)
+        self.assertEqual(report["create"], 0)
+        self.assertEqual(report["update"], 1)
+        self.assertEqual(photo.stage.call_args.args[0].destination["price"], 1200)
+        self.assertNotIn("price", photo.stage.call_args.args[0].update)
+
+    def test_mirrors_names_shelf_article_and_order_rules(self):
+        parent = {**source(), "mod_title": {"ua": "Звичайний"}, "multiplicity": "2",
+                  "minimal_order": "2", "novapost_material": "ABS", "price": 299,
+                  "article_for_display": "PUBLIC", "countdown_end_time": "",
+                  "characteristics": {"material": "ABS", "stockBoxDmg": "3"}}
+        child = {**parent, "article": "A-BOX-DMG", "mod_title": {"ua": "Пошкоджена упаковка"},
+                 "article_for_display": "OTHER", "minimal_order": "0", "novapost_material": "PP", "price": 149,
+                 "countdown_end_time": "2025-01-01", "characteristics": {"stockBoxDmg": "0"}}
+        diff = changes_between(parent, child)
+        self.assertEqual(diff, {"mod_title": {"ua": "Звичайний"}, "article_for_display": "PUBLIC",
+                                "minimal_order": "2", "multiplicity": "2", "novapost_material": "ABS",
+                                "countdown_end_time": "", "characteristics": {"material": "ABS"}})
 
     def test_sticker_order_does_not_trigger_updates(self):
         parent = {**source(), "icons": [{"id": 3, "value": "Новинка"}, {"id": 4, "value": "Акція"}]}
@@ -147,7 +199,30 @@ class MirrorTests(unittest.TestCase):
                  "characteristics": {"material": "metal", "stock": "3", "obsolete": "x"}}
         plan = plan_catalog([parent, child], DEFAULTS, {})[0][0]
         self.assertEqual(plan.update["characteristics"], {"material": "ABS", "obsolete": ""})
-        self.assertFalse({"price", "price_old", "quantity", "presence", "display_in_showcase"} & plan.update.keys())
+        self.assertEqual(plan.update["price_old"], parent["price_old"])
+        self.assertFalse({"price", "quantity", "presence", "display_in_showcase"} & plan.update.keys())
+
+    def test_copies_price_levels_but_clears_quantity_discounts(self):
+        parent = {**source(), "price_levels": [{"level_id": 4, "price": 999}, {"level_id": 3, "price": 1250}],
+                  "wholesale_prices": [{"minimal_threshold": 2, "price": 2999}]}
+        child = {**parent, "article": "A-BOX-DMG", "price": 2334, "price_levels": [],
+                 "wholesale_prices": parent["wholesale_prices"]}
+        plan = plan_catalog([parent, child], DEFAULTS, {})[0][0]
+        self.assertEqual(plan.update["price_levels"], [{"level_id": 3, "price": 1250}, {"level_id": 4, "price": 999}])
+        self.assertEqual(plan.update["wholesale_prices"], [])
+        self.assertNotIn("price", plan.update)
+
+    def test_readback_checks_the_content_and_order_of_all_gallery_images(self):
+        colors = {"red": "red", "red-copy": "red", "blue": "blue", "blue-copy": "blue"}
+        images = {}
+        for link, color in colors.items():
+            data = BytesIO()
+            Image.new("RGB", (60, 60), color).save(data, format="JPEG")
+            images[link] = data.getvalue()
+        store = PhotoStore({"photo_directory": ".", "photo_base_url": "https://attoys.com.ua"}, "https://attoys.com.ua")
+        with patch.object(store, "download", side_effect=images.__getitem__):
+            self.assertTrue(store.matches(["red", "blue"], ["red-copy", "blue-copy"]))
+            self.assertFalse(store.matches(["red", "blue"], ["blue-copy", "red-copy"]))
 
     def test_preexisting_groups_are_left_for_manual_action(self):
         plans, skipped = plan_catalog([source(), source("B", "A")], DEFAULTS, {})
@@ -188,7 +263,8 @@ class MirrorTests(unittest.TestCase):
         promotions = {"A": {"status": "active", "promo_on_site": parent["images"][0]}}
         plans, skipped = plan_catalog([parent], DEFAULTS, {}, promotion_galleries=promotions)
         self.assertFalse(skipped)
-        self.assertEqual(plans[0].images, [parent["images"][1]])
+        self.assertEqual(plans[0].images, parent["images"])
+        self.assertEqual(plans[0].banner_source, parent["images"][1])
         self.assertEqual(plans[0].update["price"], 2334)
 
 

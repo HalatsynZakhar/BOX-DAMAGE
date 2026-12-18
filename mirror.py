@@ -3,7 +3,9 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
+from functools import lru_cache
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import re
@@ -11,6 +13,7 @@ from time import monotonic, sleep
 from urllib.parse import quote, urlsplit
 
 import requests
+from PIL import Image, ImageOps
 
 from banner import VERSION, render_banner
 
@@ -21,25 +24,19 @@ INTACT = "Нова упаковка"
 LEGACY_INTACT = "Ціла упаковка"
 DAMAGED = "Пошкоджена упаковка"
 IMPORT_BATCH_BYTES = 110_000
-LABELS = {"ua": DAMAGED, "ru": "Повреждённая упаковка"}
-STOCK_KEYS = {"stock", "stockparent", "stockboxdmg", "availability", "quantity", "residues"}
-CORE = (
-    "title", "description", "short_description", "marketplace_description",
-    "brand", "parent", "alt_parent", "adult", "uktzed", "condition", "gtin", "mpn",
-    "color", "guarantee_shop", "guarantee_length", "h1_title", "seo_title",
-    "seo_description", "seo_keywords", "icons", "accessories", "gifts",
-)
-LOCALIZED = {"title", "description", "short_description", "marketplace_description",
-             "h1_title", "seo_title", "seo_description", "seo_keywords"}
+EXPORT_HUB_URL = "http://127.0.0.1:8111"
+EXPORT_HUB_MAX_AGE = 600
+STOCK_KEYS = {"stock", "stockparent", "stockboxdmg", "availability", "quantity", "residues", "instockforprom"}
+MIRRORED_PRICE_FIELDS = {"price_old", "price_levels"}
+LOCALIZED = {"title", "mod_title", "description", "short_description", "marketplace_description",
+             "h1_title", "seo_title", "seo_description", "seo_keywords", "countdown_description"}
+GALLERIES = ("gallery_common", "gallery_360")
+ORDER_FIELDS = ("minimal_order", "multiplicity")
 SYSTEM = {
-    *CORE, PACKAGING, "mod_title", "article", "parent_article", "article_for_display",
-    "creation_time", "currency", "discount", "display_in_showcase", "characteristics",
+    PACKAGING, "article", "parent_article", "display_in_showcase", "presence",
+    "images", *GALLERIES, "characteristics", "creation_time", "discount", "link", "slug",
     "bind_accessories", "bind_accessories_categories", "bind_gifts", "bind_gifts_categories",
-    "countdown_description", "countdown_end_time", "export_to_marketplace", "images",
-    "gallery_360", "gallery_common", "in_stock_for_prom", "installments_payment", "is_digital_product",
-    "link", "monobank_installments_payment", "pumb_installments_payments", "supplier",
-    "popularity", "pre_order_delivery_time", "presence", "slug", "checkbox_taxes", "vchasno_taxes",
-    "minimal_order", "multiplicity",
+    "general_article_number", "is_box_damaged", "variant_group", "has_variants", "stock_mismatch",
 }
 # The API catalog also returns integration-specific operational fields.
 DEFAULTS = {
@@ -73,7 +70,7 @@ def is_damaged(product):
 
 def is_operational(name):
     name = clean_key(name)
-    return (name in STOCK_KEYS or "price" in name or not name.isascii() or name.startswith("novapost"))
+    return name in STOCK_KEYS or "price" in name
 
 
 def api_value(value):
@@ -89,20 +86,28 @@ def api_value(value):
 
 def content(product):
     out = {}
-    for name, value in product.items():
-        if name not in CORE and (name in SYSTEM or is_operational(name)):
+    fields = {"countdown_end_time": "", "price_old": 0, "price_levels": [], **product}
+    for name, value in fields.items():
+        if name in SYSTEM or (is_operational(name) and name not in MIRRORED_PRICE_FIELDS):
             continue
-        if value is None or (name == "brand" and not value):
-            # Null selections export consistently as an empty value.
-            if name not in LOCALIZED:
-                continue
+        if value is None:
+            value = ""
         if name in ("parent", "condition") and isinstance(value, dict) and value.get("id"):
             out[name] = {"id": value["id"]}
         elif name == "alt_parent" and isinstance(value, list):
             out[name] = [{"id": item["id"]} if isinstance(item, dict) and item.get("id") else api_value(item)
                          for item in value]
+        elif name == "export_to_marketplace" and isinstance(value, list):
+            out[name] = ";".join(sorted(filter(None, map(text_value, value))))
+        elif name == "price_levels":
+            out[name] = sorted(({"level_id": int(level["level_id"]), "price": float(level["price"])}
+                                for level in (value or [])), key=lambda level: level["level_id"])
+        elif name == "price_old" and value in ("", None):
+            out[name] = 0
+        elif name in ORDER_FIELDS:
+            out[name] = str(value) if value and str(value) != "0" else "1"
         else:
-            out[name] = api_value(value if value is not None else "")
+            out[name] = api_value(value)
     if isinstance(product.get("characteristics"), dict):
         out["characteristics"] = {name: api_value(value) for name, value in product["characteristics"].items()
                                   if not is_operational(name)}
@@ -112,17 +117,18 @@ def content(product):
 def changes_between(original, child):
     expected = content(original)
     current = content(child)
-    changes = {key: value for key, value in expected.items() if current.get(key) != value}
-    # Horoshop can reorder stickers and additional categories after import.
+    changes = {key: value for key, value in expected.items()
+               if current.get(key, "") != value}
+    # Horoshop can reorder selections without changing their membership.
     def unordered(values):
         return Counter(json.dumps(value, sort_keys=True, ensure_ascii=False) for value in values)
 
-    for field in ("icons", "alt_parent"):
+    for field in ("icons", "alt_parent", "accessories", "gifts"):
         if field in changes and isinstance(expected[field], list) and isinstance(current.get(field), list):
             if unordered(expected[field]) == unordered(current[field]):
                 del changes[field]
-    if "characteristics" in expected:
-        wanted = expected["characteristics"]
+    if "characteristics" in expected or "characteristics" in current:
+        wanted = expected.get("characteristics", {})
         previous = current.get("characteristics", {})
         diff = {key: value for key, value in wanted.items() if previous.get(key) != value}
         diff.update({key: "" for key, value in previous.items() if key not in wanted and value not in ("", None, [])})
@@ -130,17 +136,9 @@ def changes_between(original, child):
             changes["characteristics"] = diff
         else:
             changes.pop("characteristics", None)
+    if changes.keys() & set(ORDER_FIELDS):
+        changes.update({key: expected[key] for key in ORDER_FIELDS if key in expected})
     return changes
-
-
-def damaged_name(source):
-    title = source.get("title")
-    variant = source.get("mod_title")
-    names = {}
-    for lang, warning in LABELS.items():
-        base = (variant.get(lang) if isinstance(variant, dict) else variant) or text_value(title, lang)
-        names[lang] = f"{base} — {warning}" if base else warning
-    return names
 
 
 def initial_price(source, percent):
@@ -158,12 +156,18 @@ def encode_json(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def retry_seconds(message):
+    retry = re.search(r"\bretry after\s+(\d+)\s+seconds?\b", str(message), re.IGNORECASE)
+    return int(retry[1]) if retry else 0
+
+
 @dataclass
 class Plan:
     source: dict
     destination: dict | None
     update: dict
     images: list[str]
+    banner_source: str
     photo_signature: str
     pending: list[str]
     price_pending: bool
@@ -171,13 +175,17 @@ class Plan:
 
 def product_images(source, promotion):
     images = source.get("images") or (source.get("gallery_common") or [])[:1]
+    if not isinstance(images, list) or not all(isinstance(link, str) for link in images):
+        return [], ""
+    image = images[0] if images else ""
     if promotion:
         promo_url = promotion.get("promo_on_site")
-        if promo_url and promo_url in images:
-            images = [link for link in images if link != promo_url]
-        elif not promo_url:
-            images = (promotion.get("baseline") or {}).get("original_links") or images
-    return images if isinstance(images, list) and all(isinstance(link, str) for link in images) else []
+        original = (promotion.get("baseline") or {}).get("original_links") or []
+        if promo_url and promo_url == image:
+            image = next((link for link in images if link != promo_url), "")
+        elif not promo_url and original:
+            image = original[0]
+    return images, image
 
 
 def index_catalog(products):
@@ -225,7 +233,6 @@ def plan_catalog(products, options, ledger, only=None, promotion_galleries=None)
         if is_damaged(source):
             continue
         article = source["article"]
-        name = damaged_name(source)
         parent = str(source.get("parent_article") or article).upper()
         child = index.get(key + SUFFIX)
         previous = ledger.get(key, {})
@@ -246,7 +253,7 @@ def plan_catalog(products, options, ledger, only=None, promotion_galleries=None)
             skipped.append({"article": article, "reason": skip})
             continue
 
-        images = product_images(source, promotion_galleries.get(key))
+        images, banner_source = product_images(source, promotion_galleries.get(key))
         price = initial_price(source, options["percent"])
         assign_price = not child or (previous.get("price_pending") and
                                      child.get("price") in (None, "", 0, "0", "0.00"))
@@ -254,10 +261,12 @@ def plan_catalog(products, options, ledger, only=None, promotion_galleries=None)
         pending = []
         if price_pending:
             pending.append("Немає РРЦ для стартової ціни")
-        if not images:
+        if not banner_source:
             pending.append("Немає доступного списку фотографій")
 
-        update = changes_between(source, child) if child else content(source)
+        update = changes_between(source, child) if child else {
+            key: value for key, value in content(source).items() if value != "" or key in LOCALIZED
+        }
         if not child:
             update.update(parent_article=article, display_in_showcase=options["display"] and not pending)
             if source.get("article_for_display"):
@@ -266,18 +275,25 @@ def plan_catalog(products, options, ledger, only=None, promotion_galleries=None)
                 update["presence"] = options["absence"]
             # With stock accounting enabled, new items have zero by default.
         if assign_price and price is not None:
-            update.update(price=price, price_old=source["price_old"])
-        if not child or child.get("mod_title") != name:
-            update["mod_title"] = name
+            update["price"] = price
+        if not child or child.get("wholesale_prices"):
+            update["wholesale_prices"] = []
         if not child or pack_value(child) != DAMAGED:
             update[PACKAGING] = DAMAGED
 
-        signature = hashlib.sha256(json.dumps([VERSION, images], ensure_ascii=False).encode()).hexdigest()
-        refresh = images and (not child or previous.get("signature") != signature
-                              or not child.get("images") or child["images"][0] != previous.get("first"))
+        for field in GALLERIES:
+            wanted = source.get(field) or []
+            actual = (child.get(field) or []) if child else []
+            if (child or field == "gallery_360") and actual != wanted:
+                if previous.get(field) != {"source": wanted, "copy": actual}:
+                    update[field] = {"links": wanted, "override": True} if wanted else {"removeAll": True}
+
+        signature = hashlib.sha256(encode_json([VERSION, banner_source, images])).hexdigest()
+        refresh = banner_source and (not child or previous.get("signature") != signature
+                                     or child.get("images") != previous.get("gallery"))
         if update or refresh or pending:
             results.append(Plan(source, child, {"article": article + SUFFIX, **update},
-                                images if refresh else [], signature, pending, price_pending))
+                                images if refresh else [], banner_source, signature, pending, price_pending))
     return results, skipped
 
 
@@ -308,9 +324,47 @@ class Horoshop:
             raise CatalogError("Підтримується лише каталог ATTOYS.")
         self.credentials = {key: credentials[key] for key in ("login", "password")}
         self.session = requests.Session()
+        hub = tracker_config.get("export_hub") or {}
+        self.export_hub = str(hub.get("url") or EXPORT_HUB_URL).rstrip("/")
+        self.snapshot_max_age = max(60, int(hub.get("max_age_seconds", EXPORT_HUB_MAX_AGE)))
         self.token = None
         self.last_request = 0.0
         self.on_rate_limit = on_rate_limit
+
+    def await_quota(self, delay):
+        if self.on_rate_limit:
+            self.on_rate_limit(delay)
+        sleep(delay)
+        if self.on_rate_limit:
+            self.on_rate_limit(0)
+
+    def snapshot(self, force=False):
+        max_age = 60 if force else self.snapshot_max_age
+        params = {"type": "full", "max_age": max_age, "client": "BOX-DAMAGE"}
+        while True:
+            try:
+                response = self.session.get(f"{self.export_hub}/api/catalog", params=params,
+                                            timeout=(5, 240), allow_redirects=False)
+                payload = response.json()
+            except (requests.RequestException, ValueError) as error:
+                raise CatalogError(f"ExportHub недоступний: {error}") from error
+            if response.status_code != 200:
+                detail = payload.get("detail", "")
+                wait = retry_seconds(detail)
+                if wait:
+                    self.await_quota(wait + 2)
+                    continue
+                raise CatalogError(f"ExportHub HTTP {response.status_code}: {detail}")
+            meta = payload.get("meta") or {}
+            products = payload.get("products")
+            age = meta.get("age_seconds")
+            exported_at = meta.get("effective_exported_at")
+            if (payload.get("status") != "OK" or meta.get("export_type_served") != "full"
+                    or meta.get("stale") or not isinstance(age, (float, int)) or age > max_age
+                    or not exported_at or not isinstance(products, list) or not products
+                    or meta.get("products_count", len(products)) != len(products)):
+                raise CatalogError("ExportHub не підтвердив свіжий повний знімок каталогу.")
+            return products, {"exported_at": exported_at, "cache_hit": bool(meta.get("cache_hit"))}
 
     def _post(self, method, data):
         payload = encode_json(data)
@@ -335,14 +389,8 @@ class Horoshop:
                 return response
             header = reply.headers.get("Retry-After", "")
             message = detail.get("message", "") if isinstance(detail, dict) else ""
-            retry = re.search(r"\bretry after\s+(\d+)\s+seconds?\b", str(message), re.IGNORECASE)
-            requested = max(int(header) if header.isdecimal() else 0, int(retry[1]) if retry else 0)
-            delay = (requested or 60) + 2
-            if self.on_rate_limit:
-                self.on_rate_limit(delay)
-            sleep(delay)
-            if self.on_rate_limit:
-                self.on_rate_limit(0)
+            requested = max(int(header) if header.isdecimal() else 0, retry_seconds(message))
+            self.await_quota((requested or 60) + 2)
 
     def call(self, method, data):
         for _ in range(2):
@@ -363,14 +411,14 @@ class Horoshop:
                                + (f" {message}" if message else ""))
         return response.get("response") or {}
 
-    def catalog(self, articles=None, *, fields=None):
+    def catalog(self, articles, *, fields=None):
+        if not articles:
+            return []
         result = []
         limit = 500
         offset = 0
         while True:
-            params = {"limit": limit, "offset": offset}
-            if articles is not None:
-                params["expr"] = {"article": articles}
+            params = {"limit": limit, "offset": offset, "expr": {"article": articles}}
             if fields:
                 params["includedParams"] = list(fields)
             data = self.call("catalog/export", params)
@@ -403,8 +451,7 @@ class PhotoStore:
         self.base = config["photo_base_url"].rstrip("/")
         self.domain = urlsplit(domain).hostname
 
-    def stage(self, plan):
-        source = plan.images[0]
+    def download(self, source):
         url = urlsplit(source)
         if url.scheme != "https" or url.hostname != self.domain or url.username:
             raise CatalogError("Джерело першого фото поза доменом ATTOYS.")
@@ -416,7 +463,31 @@ class PhotoStore:
                 content.extend(chunk)
                 if len(content) > 8 * 1024 * 1024:
                     raise CatalogError("Джерело фото перевищує 8 МБ.")
-        data = render_banner(bytes(content))
+        return bytes(content)
+
+    @staticmethod
+    def fingerprint(data):
+        with Image.open(BytesIO(data)) as image:
+            return ImageOps.exif_transpose(image).convert("RGB").resize((20, 20), Image.Resampling.LANCZOS).tobytes()
+
+    @lru_cache(maxsize=512)
+    def remote_fingerprint(self, link):
+        return self.fingerprint(self.download(link))
+
+    def matches(self, expected, observed):
+        if len(expected) != len(observed):
+            return False
+        for wanted, actual in zip(expected, observed, strict=True):
+            if wanted == actual:
+                continue
+            target = self.fingerprint(wanted.read_bytes()) if isinstance(wanted, Path) else self.remote_fingerprint(wanted)
+            current = self.remote_fingerprint(actual)
+            if sum(abs(a - b) for a, b in zip(target, current, strict=True)) > len(target) * 8:
+                return False
+        return True
+
+    def stage(self, plan):
+        data = render_banner(self.download(plan.banner_source))
         self.directory.mkdir(parents=True, exist_ok=True)
         # An underscore keeps these temporary images out of the main photo feed.
         prefix = hashlib.sha256(plan.update["article"].encode()).hexdigest()[:24]
@@ -432,21 +503,33 @@ class PhotoStore:
         return path, {"links": [link, *plan.images[1:]], "override": True}
 
 
-def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progress=None, promotion_galleries=None):
-    products = catalog.catalog()
+def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progress=None, promotion_galleries=None,
+             force=False):
+    if apply and options["approved_banner"] != VERSION:
+        raise CatalogError("Спочатку погодьте поточний вигляд плашки.")
+    products, snapshot = catalog.snapshot(force=force)
     by_article = index_catalog(products)
+    if apply and snapshot["cache_hit"]:
+        # A copy created after the shared snapshot must retain its independent fields.
+        missing = [row["article"] + SUFFIX for key, row in by_article.items()
+                   if key + SUFFIX not in by_article and not is_damaged(row) and matches_article(row, only)]
+        for offset in range(0, len(missing), 250):
+            found = catalog.catalog(missing[offset:offset + 250], fields=["article"])
+            if found:
+                recent = catalog.catalog([row["article"] for row in found])
+                products.extend(recent)
+        by_article = index_catalog(products)
     packaging = packaging_updates(products, only)
     coverage = copy_coverage(products, only)
     report = {
         "catalog_size": len(products), "create": 0, "update": 0,
         "skipped": 0, "verified": 0, "errors": [], "apply": apply,
         "packaging": {"planned": len(packaging), "verified": 0, "failed": 0},
+        "snapshot": snapshot,
         "coverage": sorted(coverage.values(), key=lambda row: row["availability"]),
     }
     unconfirmed = set()
     if apply:
-        if options["approved_banner"] != VERSION:
-            raise CatalogError("Спочатку погодьте поточний вигляд плашки.")
         if progress:
             progress(report, ledger)
         for offset in range(0, len(packaging), 200):
@@ -516,7 +599,29 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
             catalog.update(entries)
         verified = {row["article"].upper(): row for row in catalog.catalog(
             [entry["article"] for _, entry, _ in prepared])}
-        for plan, entry, staged in prepared:
+
+        def verify_media(item):
+            plan, entry, staged = item
+            actual = verified.get(entry["article"].upper())
+            if not actual:
+                return {}
+            expected = {field: entry[field].get("links", []) for field in GALLERIES if field in entry}
+            if plan.destination is None and "gallery_common" not in expected:
+                expected["gallery_common"] = plan.source.get("gallery_common") or []
+            if staged:
+                expected["images"] = [staged, *plan.images[1:]]
+            failed = {}
+            for field, links in expected.items():
+                try:
+                    if not photos.matches(links, actual.get(field) or []):
+                        failed[field] = None
+                except (CatalogError, OSError, ValueError, requests.RequestException):
+                    failed[field] = None
+            return failed
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            media_errors = list(executor.map(verify_media, prepared))
+        for (plan, entry, staged), media in zip(prepared, media_errors, strict=True):
             observed = verified.get(entry["article"].upper())
             linked = observed and (
                 str(observed.get("parent_article") or "").upper() == plan.source["article"].upper()
@@ -524,9 +629,6 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
             if linked and plan.destination is None:
                 coverage[availability(plan.source)]["linked"] += 1
             checks = linked and pack_value(observed) == DAMAGED
-            if checks and "mod_title" in entry:
-                checks = all(text_value(observed.get("mod_title"), language) == name
-                             for language, name in entry["mod_title"].items())
             if checks and "price" in entry:
                 checks = str(observed.get("price")) in {str(entry["price"]), f"{entry['price']}.0"}
             if checks and plan.destination is None:
@@ -535,11 +637,11 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                 )
                 if options["inventory_mode"] == "presence":
                     checks = checks and text_value(observed.get("presence")) == options["absence"]
-            differences = changes_between(plan.source, observed) if checks else {}
+            differences = {**changes_between(plan.source, observed), **media} if checks else {}
+            if checks and observed.get("wholesale_prices"):
+                differences["wholesale_prices"] = []
+            galleries = {field: entry[field].get("links", []) for field in GALLERIES if field in entry}
             checks = checks and not differences
-            if checks and staged:
-                images = observed.get("images") or []
-                checks = len(images) == len(plan.images) and images[0] != plan.images[0]
             if not checks:
                 reason = "Хорошоп не підтвердив усі поля копії"
                 if differences:
@@ -547,12 +649,15 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
                 report["errors"].append({"article": entry["article"], "reason": reason})
                 continue
             key = plan.source["article"].upper()
-            if staged or plan.price_pending:
+            if staged or plan.price_pending or galleries:
                 record = ledger.setdefault(key, {})
                 if plan.price_pending:
                     record["price_pending"] = True
+                for field, links in galleries.items():
+                    record[field] = {"source": links, "copy": observed.get(field) or []}
             if staged:
-                record.update(signature=plan.photo_signature, first=observed["images"][0])
+                record.update(signature=plan.photo_signature, gallery=observed["images"])
+                record.pop("first", None)
                 staged.unlink(missing_ok=True)
             if "price" in entry and key in ledger:
                 ledger[key].pop("price_pending", None)

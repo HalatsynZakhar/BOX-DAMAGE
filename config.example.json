@@ -8,6 +8,10 @@
     "password": ""
   },
   "promotion_gallery_db": "",
+  "export_hub": {
+    "url": "http://127.0.0.1:8111",
+    "max_age_seconds": 600
+  },
   "photo_directory": "D:/ShareFiles/public/foto/box-dmg",
   "photo_base_url": "http://176.104.6.149:8080/foto/box-dmg"
 }

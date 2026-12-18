@@ -95,20 +95,21 @@ class Preferences(BaseModel):
 class Job(BaseModel):
     apply: bool = False
     article: str = Field(default="", max_length=200)
+    force: bool = False
 
 
 class Approval(BaseModel):
     version: str
 
 
-def launch(apply, article="", scheduled=False):
+def launch(apply, article="", scheduled=False, force=False):
     if not LOCK.acquire(False):
         raise HTTPException(409, "Перевірка вже триває.")
     options = settings()
     if apply and options["approved_banner"] != VERSION:
         LOCK.release()
         raise HTTPException(409, "Поточна плашка ще не погоджена.")
-    report = {"running": True, "apply": apply, "scheduled": scheduled, "article": article,
+    report = {"running": True, "apply": apply, "scheduled": scheduled, "article": article, "force": force,
               "started_at": datetime.now(timezone.utc).isoformat()}
     waiting_until = read_json(JOURNAL, {}).get("waiting_until")
     retry_at = datetime.fromisoformat(waiting_until) if waiting_until else None
@@ -144,7 +145,7 @@ def launch(apply, article="", scheduled=False):
 
             report["result"] = run_sync(shop, images, options, ledger, apply=apply,
                                         only=article, progress=save_progress,
-                                        promotion_galleries=promotion_galleries(runtime))
+                                        promotion_galleries=promotion_galleries(runtime), force=force)
         except Exception as error:
             LOG.exception("Не вдалося завершити перевірку BOX-DMG")
             report["error"] = str(error)
@@ -252,7 +253,7 @@ def approve_banner(req: Approval):
 
 @app.post("/api/run", status_code=202, dependencies=ADMIN)
 def run(req: Job):
-    launch(req.apply, req.article.strip().upper())
+    launch(req.apply, req.article.strip().upper(), force=req.force)
     return Response(status_code=202)
 
 
