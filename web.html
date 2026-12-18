@@ -323,7 +323,8 @@
       if (sorted.includes(previous)) select.value = previous;
     }
     document.querySelector('#results-source').textContent =
-      (result.article ? 'Артикул ' + result.article : 'Весь каталог') + ' · ' + dateLabel(result.snapshot.exported_at);
+      (result.article ? 'Артикул ' + result.article : 'Весь каталог') + ' · ' + dateLabel(result.snapshot.exported_at) +
+      (result.preview ? ' · Початковий стан' : '');
     document.querySelector('#catalog-results').hidden = false;
     renderResults();
   }

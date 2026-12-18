@@ -802,7 +802,9 @@ def run_sync(catalog, photos, options, ledger, *, apply=False, only=None, progre
         report["rows"] = result_rows(products, only, candidates, exclusions, ledger, report, confirmed)
         return report
     if progress:
-        progress(report, ledger)
+        overview = {**report, "rows": result_rows(products, only, candidates, exclusions, ledger,
+                                                  {**report, "apply": False}, confirmed)}
+        progress(overview, ledger)
 
     def prepare(plan):
         entry = dict(plan.update)

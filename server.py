@@ -147,14 +147,19 @@ def launch(apply, article="", scheduled=False, force=False):
 
             def save_progress(result, photo_state):
                 store(LEDGER, photo_state)
-                report["result"] = result
+                if "rows" in result and not report.get("results_version"):
+                    version = report["started_at"] + "/preview"
+                    store(RESULTS, {"version": version, "article": article, "snapshot": result["snapshot"],
+                                    "preview": True, "rows": result["rows"]})
+                    report["results_version"] = version
+                report["result"] = {key: value for key, value in result.items() if key != "rows"}
                 store(JOURNAL, report)
 
             with closing(shop.session):
                 result = run_sync(shop, images, options, ledger, apply=apply,
                                   only=article, progress=save_progress,
                                   promotion_galleries=promotion_galleries(runtime))
-            store(RESULTS, {"version": report["started_at"], "article": article,
+            store(RESULTS, {"version": report["started_at"], "article": article, "preview": not apply,
                             "snapshot": result["snapshot"], "rows": result.pop("rows")})
             report.update(result=result, results_version=report["started_at"])
         except SnapshotUnavailable as error:
