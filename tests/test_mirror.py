@@ -307,15 +307,15 @@ class MirrorTests(unittest.TestCase):
 
         report = run()
         self.assertEqual(report["gift_prices"], {"updated": 1})
-        self.assertEqual(child["price"], 1965.25)
+        self.assertEqual(child["price"], 1965)
         self.assertEqual(run()["gift_prices"], {"ok": 1})
         self.assertEqual(shop.update.call_count, 1)
         child["gifts"] = [{"article": "G1"}]
         run()
-        self.assertEqual(child["price"], 1925.25)
+        self.assertEqual(child["price"], 1925)
         gift1["price_old"] = 299
         run(25)
-        self.assertEqual(child["price"], 1875.50)
+        self.assertEqual(child["price"], 1875)
         run(0)
         self.assertEqual(child["price"], 1800.75)
         self.assertNotIn("gift_base_price", ledger["A"])
@@ -352,7 +352,7 @@ class MirrorTests(unittest.TestCase):
         with self.assertRaises(CatalogError):
             run(ledger)
         self.assertEqual(stored["A"]["gift_base_price"], "2000")
-        self.assertEqual(child["price"], 2124.50)
+        self.assertEqual(child["price"], 2124)
         self.assertEqual(run(deepcopy(stored))["gift_prices"], {"ok": 1})
         self.assertEqual(shop.update.call_count, 1)
         child["gifts"] = []
@@ -378,7 +378,7 @@ class MirrorTests(unittest.TestCase):
         report = run_sync(shop, Mock(), {**DEFAULTS, "approved_banner": VERSION}, {}, only="A", apply=True)
 
         self.assertEqual(report["gift_prices"], {"updated": 1})
-        self.assertEqual(live["A-BOX-DMG"]["price"], 2458.50)
+        self.assertEqual(live["A-BOX-DMG"]["price"], 2458)
         self.assertEqual(live["A-BOX-DMG"]["gifts"], [{"article": "G1"}])
 
     def test_set_registry_detects_only_explicit_copy_members(self):

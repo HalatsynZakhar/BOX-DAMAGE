@@ -2,7 +2,7 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 from functools import lru_cache
 import hashlib
 from io import BytesIO
@@ -679,7 +679,9 @@ class GiftPrice:
 
     @property
     def target(self):
-        return self.base + self.surcharge if self.base is not None else None
+        if self.base is None or not self.surcharge:
+            return self.base
+        return (self.base + self.surcharge).to_integral_value(rounding=ROUND_FLOOR)
 
 
 def gift_quote(child, catalog, percent, saved_base):
@@ -696,7 +698,7 @@ def gift_quote(child, catalog, percent, saved_base):
     if missing:
         return GiftPrice(detail="У каталозі бракує РРЦ подарунків: " + ", ".join(missing))
     highest = max(prices.values())
-    surcharge = (highest * Decimal(str(percent)) / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    surcharge = highest * Decimal(str(percent)) / 100
     return GiftPrice(base, surcharge)
 
 
@@ -758,7 +760,8 @@ def reconcile_gift_prices(shop, index, options, ledger, *, apply, only, skipped,
                 if quote.surcharge and saved is None:
                     ledger.setdefault(key, {})[GIFT_BASE] = str(quote.base)
                 if quote.target != positive_price(child.get("price")):
-                    updates.append({"article": child["article"], "price": float(quote.target)})
+                    price = int(quote.target) if quote.surcharge else float(quote.target)
+                    updates.append({"article": child["article"], "price": price})
                     expected[key] = (child["article"].upper(), quote)
                 else:
                     if not quote.surcharge:
@@ -787,7 +790,8 @@ def reconcile_gift_prices(shop, index, options, ledger, *, apply, only, skipped,
 
 def gift_price_detail(quote):
     if quote.surcharge:
-        return f"Ціна з подарунком: {quote.base:.2f} + {quote.surcharge:.2f} = {quote.target:.2f} грн."
+        return (f"Ціна з подарунком: {quote.base:.2f} + {quote.surcharge.normalize():f} → "
+                f"{quote.target:.0f} грн після округлення вниз.")
     return f"Базова ціна без надбавки: {quote.base:.2f} грн."
 
 
